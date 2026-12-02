@@ -53,6 +53,7 @@ On other distros, install PyQt6 and playerctl with your package manager.
 | Lyrics late / early for every song | `Ctrl` + `+` / `-` (handy for Bluetooth headphone delay) |
 | Always on top | `T` |
 | Re-fetch lyrics | `R` |
+| Word by word / whole line at once | `W`, or right-click → Timing |
 | Check for updates / install update | `U`, or right-click → Updates |
 | Menu (size presets, background opacity, …) | Right-click |
 | Quit | `Esc` or `Q` |

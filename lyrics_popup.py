@@ -19,6 +19,7 @@ Controls:
   Ctrl + / -        same, for every song (e.g. Bluetooth headphone delay)
   T                 toggle always on top
   R                 re-fetch lyrics
+  W                 word by word / whole line at once
   U                 check for updates / install the waiting update
   Esc / Q           quit
 """
@@ -55,7 +56,7 @@ CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / f"{APP}.json"
 USER_AGENT = "lyrics-popup/1.0 (personal desktop lyrics viewer)"
 POLL_SECONDS = 0.5         # how often we ask the player what's going on
-ANIM_LEAD = 0.15          # start animations a touch early so words are readable as they're sung
+ANIM_LEAD = 0.08          # start animations a touch early so words are readable as they're sung
 UPDATE_CHECK_HOURS = 6     # how often to look for updates on GitHub
 REPO_DIR = Path(__file__).resolve().parent
 
@@ -386,7 +387,7 @@ def word_weight(word, i, n, rnd):
 class Line:
     """One lyric line, pre-planned: words, sizes, reveal times, motion style."""
 
-    def __init__(self, text, start, next_start, seed, intro=False, word_times=None):
+    def __init__(self, text, start, next_start, seed, intro=False, word_times=None, whole=False):
         self.text = text
         self.start = start
         self.intro = intro
@@ -400,10 +401,14 @@ class Line:
         if word_times and len(word_times) == n:
             # Enhanced LRC: every word has its own timestamp
             self.reveals = [start if t is None else t for t in word_times]
+        elif whole or intro:
+            # Whole line at once (a quick ripple so it still animates)
+            self.reveals = [start + i * 0.05 for i in range(n)]
         else:
-            # Spread the words over roughly how long it takes to sing them
-            # (~3.5 words/sec), never more than 60% of the gap to the next line
-            span = min(dur * 0.6, max(0.25, n * 0.28))
+            # Only the line start is known, so estimate: a line is normally sung
+            # across most of the gap to the next line. If that gap is long (a break
+            # follows), assume a relaxed singing pace instead.
+            span = max(0.25, min(dur * 0.85, n * 0.6 + 0.3))
             lens = [len(w) + 2 for w in words]
             total = sum(lens)
             acc, self.reveals = 0, []
@@ -628,6 +633,7 @@ class LyricsWindow(QWidget):
         self.state = None
         self.track = None
         self.lines = []          # [Line] (only lines with text)
+        self._parsed = None
         self.starts = []
         self.intro = None
         self.message = "Waiting for music…"
@@ -704,13 +710,14 @@ class LyricsWindow(QWidget):
 
     def show_synced(self, parsed):
         self.show_message("")
+        self._parsed = parsed
         lines = []
         for k, (t, text, word_times) in enumerate(parsed):
             if not text.strip():
                 continue  # blank lines only mark where the previous line ends
             nxt = parsed[k + 1][0] if k + 1 < len(parsed) else t + 6
             lines.append(Line(text, t, nxt, seed=int(self.track[:6], 16) + k * 7919,
-                              word_times=word_times))
+                              word_times=word_times, whole=self.cfg.get("whole_lines", False)))
         self.lines = lines
         self.starts = [ln.start for ln in lines]
         first = self.starts[0] if lines else 0
@@ -1084,6 +1091,17 @@ class LyricsWindow(QWidget):
         save_config(self.cfg)
         self.show_toast(f"This song: {self.song_offset():+.2f}s", 1.5)
 
+    def toggle_whole_lines(self):
+        self.cfg["whole_lines"] = not self.cfg.get("whole_lines", False)
+        save_config(self.cfg)
+        self.reload_lines()
+        self.show_toast("Whole lines at once" if self.cfg["whole_lines"] else "Word by word", 1.5)
+
+    def reload_lines(self):
+        """Rebuild the current song's lines (after a timing setting changes)."""
+        if self.lines and self._parsed:
+            self.show_synced(self._parsed)
+
     def nudge_all(self, delta):
         """Shift timing for every song (e.g. Bluetooth headphone delay)."""
         self.cfg["offset"] = 0.0 if delta is None else round(self.cfg["offset"] + delta, 2)
@@ -1193,6 +1211,10 @@ class LyricsWindow(QWidget):
         sync.addAction("Lyrics are late (this song)   +", lambda: self.nudge(0.25))
         sync.addAction("Lyrics are early (this song)  −", lambda: self.nudge(-0.25))
         sync.addAction("Reset this song   0", lambda: self.nudge(None))
+        whole = QAction("Show whole line at once", sync, checkable=True,
+                        checked=self.cfg.get("whole_lines", False))
+        whole.triggered.connect(self.toggle_whole_lines)
+        sync.addAction(whole)
         sync.addSeparator()
         sync.addAction("Lyrics are late (all songs)   Ctrl +", lambda: self.nudge_all(0.25))
         sync.addAction("Lyrics are early (all songs)  Ctrl −", lambda: self.nudge_all(-0.25))
@@ -1244,6 +1266,8 @@ class LyricsWindow(QWidget):
             self.toggle_on_top()
         elif k == Qt.Key.Key_R:
             self.refetch()
+        elif k == Qt.Key.Key_W:
+            self.toggle_whole_lines()
         elif k == Qt.Key.Key_U:
             if self.updates_waiting:
                 self.start_update()
