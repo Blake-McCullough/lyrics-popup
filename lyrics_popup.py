@@ -1,0 +1,936 @@
+#!/usr/bin/env python3
+"""
+Lyrics Popup - a floating, always-on-top window that shows the song that's
+playing with kinetic, Cotodama-style lyrics: each line pops in word by word,
+big and small words, mixed fonts, motion that follows the pace of the song.
+
+Works with any MPRIS player: Spotify, YouTube Music in a browser, Elisa,
+Strawberry, VLC, mpv (with mpv-mpris), Rhythmbox, etc.
+Lyrics come from https://lrclib.net (free, no account needed).
+
+Needs:  sudo pacman -S --needed python-pyqt6 playerctl
+
+Controls:
+  drag anywhere     move the window
+  edges / corners   drag to resize (grip in the bottom-right corner)
+  Ctrl + scroll     bigger / smaller   (also [ and ] keys, or right-click > Size)
+  right-click       menu (offset, opacity, always on top, quit)
+  + / -             lyrics are late / early -> nudge by 0.25s
+  0                 reset offset
+  T                 toggle always on top
+  R                 re-fetch lyrics
+  Esc / Q           quit
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from bisect import bisect_right
+from pathlib import Path
+
+# Run through XWayland by default: there, "always on top" and window moving
+# work reliably on KDE, GNOME and Hyprland. Use --wayland to opt out.
+if "--wayland" not in sys.argv:
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb;wayland")
+
+from PyQt6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (QAction, QColor, QFont, QFontDatabase, QFontMetricsF,
+                         QPainter, QPainterPath, QPen, QRadialGradient)
+from PyQt6.QtWidgets import (QApplication, QLabel, QMenu,
+                             QScrollArea, QVBoxLayout, QWidget)
+
+APP = "lyrics-popup"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
+CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / f"{APP}.json"
+USER_AGENT = "lyrics-popup/1.0 (personal desktop lyrics viewer)"
+POLL_SECONDS = 0.5         # how often we ask the player what's going on
+
+DEFAULT_CONFIG = {
+    "x": None, "y": None, "w": 640, "h": 400,
+    "on_top": True, "bg_alpha": 215, "offset": 0.0,
+    "accent": "auto",   # or a colour like "#7dd3fc"
+}
+
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        cfg.update(json.loads(CONFIG_FILE.read_text()))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Player (MPRIS via playerctl)
+# --------------------------------------------------------------------------
+SEP = "␞"  # unlikely to appear in song metadata
+FIELDS = ["playerName", "status", "artist", "title", "album", "mpris:length", "position"]
+FORMAT = SEP.join("{{%s}}" % f for f in FIELDS)
+
+
+def _seconds(us):
+    try:
+        return int(float(us)) / 1_000_000
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def read_player(player=None):
+    """Return the state of the playing (or first) MPRIS player, or None."""
+    cmd = ["playerctl"]
+    cmd += ["--player", player] if player else ["--all-players"]
+    cmd += ["metadata", "--format", FORMAT]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=2).stdout
+    except FileNotFoundError:
+        return {"error": "playerctl is not installed.\nsudo pacman -S playerctl"}
+    except subprocess.TimeoutExpired:
+        return None
+
+    rows = []
+    for line in out.splitlines():
+        parts = line.split(SEP)
+        if len(parts) == len(FIELDS):
+            rows.append(dict(zip(FIELDS, parts)))
+    rows = [r for r in rows if r["title"].strip()]
+    if not rows:
+        return None
+
+    r = next((r for r in rows if r["status"] == "Playing"), rows[0])
+    artist, title = r["artist"].strip(), r["title"].strip()
+    # Browsers sometimes give "Artist - Title" with no artist field
+    if not artist and " - " in title:
+        artist, title = (s.strip() for s in title.split(" - ", 1))
+    return {
+        "player": r["playerName"],
+        "status": r["status"],
+        "artist": artist,
+        "title": title,
+        "album": r["album"].strip(),
+        "length": _seconds(r["mpris:length"]),
+        "position": _seconds(r["position"]),
+        "stamp": time.monotonic(),
+    }
+
+
+# --------------------------------------------------------------------------
+# Lyrics (lrclib.net)
+# --------------------------------------------------------------------------
+def _http_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def _clean_title(title):
+    t = re.sub(r"\s*[\(\[][^)\]]*(feat|ft\.|remaster|live|version|edit|mix|official|lyric|audio|video)[^)\]]*[\)\]]",
+               "", title, flags=re.I)
+    t = re.sub(r"\s+-\s+.*(remaster|version|edit|mix|live).*$", "", t, flags=re.I)
+    return t.strip() or title
+
+
+def _pick(results):
+    if not results:
+        return None
+    return next((r for r in results if r.get("syncedLyrics")), results[0])
+
+
+def track_key(artist, title):
+    return hashlib.sha1(f"{artist}|{title}".lower().encode()).hexdigest()
+
+
+def fetch_lyrics(artist, title, album, length, use_cache=True):
+    """Returns {"synced": str|None, "plain": str|None, "instrumental": bool} or None."""
+    cache_file = CACHE_DIR / f"{track_key(artist, title)}.json"
+    if use_cache and cache_file.exists():
+        try:
+            return json.loads(cache_file.read_text())
+        except ValueError:
+            pass
+
+    api = "https://lrclib.net/api"
+    q = urllib.parse.urlencode
+    data = None
+
+    if artist:
+        params = {"artist_name": artist, "track_name": title}
+        if album:
+            params["album_name"] = album
+        if length:
+            params["duration"] = round(length)
+        data = _http_json(f"{api}/get?{q(params)}")
+        if not data:
+            data = _pick(_http_json(f"{api}/search?{q({'artist_name': artist, 'track_name': title})}"))
+    if not data:
+        clean = _clean_title(title)
+        data = _pick(_http_json(f"{api}/search?{q({'q': f'{artist} {clean}'.strip()})}"))
+    if not data:
+        return None
+
+    result = {
+        "synced": data.get("syncedLyrics"),
+        "plain": data.get("plainLyrics"),
+        "instrumental": bool(data.get("instrumental")),
+    }
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(result))
+    except OSError:
+        pass
+    return result
+
+
+TIMESTAMP = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
+
+
+def parse_lrc(text):
+    """'[01:23.45] line' -> sorted [(83.45, 'line'), ...]"""
+    lines = []
+    for raw in text.splitlines():
+        stamps = TIMESTAMP.findall(raw)
+        if not stamps:
+            continue
+        lyric = TIMESTAMP.sub("", raw).strip()
+        for m, s in stamps:
+            lines.append((int(m) * 60 + float(s.replace(":", ".")), lyric))
+    lines.sort(key=lambda x: x[0])
+    return lines
+
+
+# --------------------------------------------------------------------------
+# Kinetic typography
+# --------------------------------------------------------------------------
+STOP_WORDS = set("""
+a an the and or but nor so yet to of in on at for with by from up into onto off
+is am are was were be been being it its it's i i'm i'll i've i'd me my mine we us
+our you you're your yours he him his she her they them their this that these those
+do did does don't can't won't not no oh ooh yeah yea na la da uh ah hey just like
+as if than then there here when what who all got get let let's
+""".split())
+
+PALETTE = ["#ff5d73", "#7dd3fc", "#fbbf24", "#a78bfa", "#34d399", "#fb923c", "#f472b6", "#60a5fa"]
+
+FONT_CHOICES = {
+    "sans": ["Inter", "Noto Sans", "Fira Sans", "Cantarell", "DejaVu Sans"],
+    "serif": ["Noto Serif Display", "Noto Serif", "Crimson Text", "DejaVu Serif"],
+    "display": ["Anton", "Bebas Neue", "Oswald", "Archivo Black", "Noto Sans"],
+}
+
+GAP_SECONDS = 7.0       # a line stays up at most this long after its last word
+EXIT_SECONDS = 0.3      # fade-out time before the next line
+
+
+def clamp(v, lo=0.0, hi=1.0):
+    return max(lo, min(hi, v))
+
+
+def ease_out(t):
+    return 1 - (1 - t) ** 3
+
+
+def ease_back(t):
+    c = 1.9
+    return 1 + (c + 1) * (t - 1) ** 3 + c * (t - 1) ** 2
+
+
+def pick_family(kind):
+    available = set(QFontDatabase.families())
+    for fam in FONT_CHOICES[kind]:
+        if fam in available:
+            return fam
+    return QApplication.font().family()
+
+
+def split_words(text):
+    words = text.split()
+    # CJK/Thai etc. with no spaces: chop into small chunks so it still animates
+    if len(words) == 1 and len(text) > 6 and any(ord(c) > 0x2E80 for c in text):
+        words = [text[i:i + 3] for i in range(0, len(text), 3)]
+    return words
+
+
+def word_weight(word, i, n, rnd):
+    core = re.sub(r"[^\w']", "", word).lower()
+    w = 1.0
+    if core in STOP_WORDS or len(core) <= 2:
+        w = 0.6
+    elif len(core) >= 7:
+        w = 1.55
+    elif len(core) >= 5:
+        w = 1.2
+    if i == n - 1 and w >= 1.0:
+        w *= 1.2                      # land on the last word
+    if (word.isupper() and len(core) > 1) or word.endswith("!"):
+        w *= 1.4                      # SHOUTED words
+    return w * rnd.uniform(0.88, 1.15)
+
+
+class Line:
+    """One lyric line, pre-planned: words, sizes, reveal times, motion style."""
+
+    def __init__(self, text, start, next_start, seed, intro=False):
+        self.text = text
+        self.start = start
+        self.intro = intro
+        rnd = random.Random(seed)
+        self.seed = seed
+        words = split_words(text)
+        n = len(words)
+        self.words = [(w, word_weight(w, i, n, rnd)) for i, w in enumerate(words)]
+
+        dur = max(0.4, next_start - start)
+        # Words are revealed across most of the line, weighted by length
+        span = min(dur * 0.75, max(0.35, n * 0.42))
+        lens = [len(w) + 2 for w in words]
+        total = sum(lens)
+        acc, self.reveals = 0, []
+        for ln in lens:
+            self.reveals.append(start + span * acc / total)
+            acc += ln
+        last = self.reveals[-1] if self.reveals else start
+        self.end = min(next_start, last + GAP_SECONDS)
+        self.exit_start = max(last + 0.25, self.end - EXIT_SECONDS)
+
+        # Fast lines get punchy motion, slow lines get calm motion
+        wps = n / max(0.6, min(dur, 8))
+        if intro:
+            self.mode = "fade"
+        elif wps >= 2.4:
+            self.mode = "pop"
+        elif wps <= 1.3:
+            self.mode = "fade"
+        else:
+            self.mode = rnd.choice(["slide", "pop", "fade"])
+        styles = {"pop": ["block", "block", "center"],
+                  "slide": ["cascade", "block", "center"],
+                  "fade": ["center", "cascade"]}[self.mode]
+        self.style = styles[seed % len(styles)]
+        self.family_kind = {"pop": "display", "slide": "sans", "fade": "serif"}[self.mode]
+        if intro:
+            self.family_kind, self.style = "sans", "center"
+        self.flip = rnd.random() < 0.5
+        self.tilts = [rnd.uniform(-14, 14) for _ in words]
+        heavy = max(range(n), key=lambda i: self.words[i][1]) if n else -1
+        self.hero = heavy if n >= 3 and self.words[heavy][1] > 1.15 else -1
+        self._layout_key = None
+        self.placed = []
+
+    def layout(self, W, H, fonts):
+        """Place words in rows inside a W x H box. Cached per size."""
+        if self._layout_key == (W, H):
+            return self.placed
+        self._layout_key = (W, H)
+        n = len(self.words)
+        if not n:
+            self.placed = []
+            return []
+
+        family = fonts.family(self.family_kind)
+        m = []  # per word: font, width, ascent, descent (at base size)
+        for text, wt in self.words:
+            weight = (QFont.Weight.Black if wt >= 1.15 else
+                      QFont.Weight.Bold if wt >= 0.9 else QFont.Weight.Light)
+            if self.family_kind == "display":
+                weight = QFont.Weight.Normal if wt < 0.9 else QFont.Weight.Black
+            f = fonts.get(family, int(100 * wt), weight)
+            fm = QFontMetricsF(f)
+            m.append((f, fm.horizontalAdvance(text), fm.ascent(), fm.descent()))
+
+        # How many rows? Wider window -> fewer rows
+        rows_n = int(clamp(round(math.sqrt(n) * 1.15 * (H / W) * 1.7), 1, min(n, 5)))
+        lens = [m[i][1] for i in range(n)]
+        target = sum(lens) / rows_n
+        rows, acc = [[]], 0.0
+        for i in range(n):
+            if rows[-1] and len(rows) < rows_n and acc + lens[i] / 2 > target * len(rows):
+                rows.append([])
+            rows[-1].append(i)
+            acc += lens[i]
+
+        space = 26
+        row_w = [sum(m[i][1] for i in r) + space * (len(r) - 1) for r in rows]
+        row_asc = [max(m[i][2] for i in r) for r in rows]
+        row_h = [max(m[i][2] for i in r) + max(m[i][3] for i in r) for r in rows]
+        gap = 0.06
+
+        if self.style == "block":
+            # Every row stretched to the full width (poster look)
+            scales = [min(W / rw, H * 0.5 / rh) for rw, rh in zip(row_w, row_h)]
+        else:
+            s = min(W / max(row_w), H * 0.55 / max(row_h))
+            scales = [s] * len(rows)
+        total = sum(rh * s * (1 + gap) for rh, s in zip(row_h, scales))
+        if total > H:
+            k = H / total
+            scales = [s * k for s in scales]
+            total = H
+
+        placed = []
+        y = (H - total) / 2
+        R = len(rows)
+        for r, (idxs, s) in enumerate(zip(rows, scales)):
+            width = row_w[r] * s
+            if self.style == "center" or self.style == "block":
+                x = (W - width) / 2
+            else:  # cascade: staircase across the box
+                frac = r / (R - 1) if R > 1 else 0.5
+                x = (W - width) * (1 - frac if self.flip else frac)
+            baseline = y + row_asc[r] * s
+            for i in idxs:
+                f, w, asc, desc = m[i]
+                placed.append({
+                    "i": i, "font": f, "text": self.words[i][0], "s": s,
+                    "w": w, "asc": asc, "desc": desc,
+                    "cx": x + w * s / 2,
+                    "cy": baseline - (asc - desc) * s / 2,
+                })
+                x += (w + space) * s
+            y += row_h[r] * s * (1 + gap)
+        self.placed = placed
+        return placed
+
+
+class FontCache:
+    def __init__(self):
+        self._fam = {}
+        self._fonts = {}
+
+    def family(self, kind):
+        if kind not in self._fam:
+            self._fam[kind] = pick_family(kind)
+        return self._fam[kind]
+
+    def get(self, family, px, weight):
+        key = (family, px, weight)
+        if key not in self._fonts:
+            f = QFont(family)
+            f.setPixelSize(max(4, px))
+            f.setWeight(weight)
+            f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+            self._fonts[key] = f
+        return self._fonts[key]
+
+
+# --------------------------------------------------------------------------
+# Window
+# --------------------------------------------------------------------------
+class Bridge(QObject):
+    player_state = pyqtSignal(object)
+    lyrics_ready = pyqtSignal(str, object, str)   # key, result, error
+
+
+class LyricsWindow(QWidget):
+    def __init__(self, cfg, player=None, poll=True):
+        super().__init__()
+        self.cfg = cfg
+        self.player = player
+        self.state = None
+        self.track = None
+        self.lines = []          # [Line] (only lines with text)
+        self.starts = []
+        self.intro = None
+        self.message = "Waiting for music…"
+        self.accent = QColor(PALETTE[1])
+        self.fonts = FontCache()
+        self.fixed_pos = None    # for screenshots/tests
+
+        self.setWindowTitle("Lyrics")
+        self._apply_flags()
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMinimumSize(280, 160)
+        self.resize(cfg["w"], cfg["h"])
+        if cfg["x"] is not None:
+            self.move(cfg["x"], cfg["y"])
+
+        self._build_plain_view()
+
+        self.bridge = Bridge()
+        self.bridge.player_state.connect(self.on_player_state)
+        self.bridge.lyrics_ready.connect(self.on_lyrics)
+        if poll:
+            threading.Thread(target=self._poll_loop, daemon=True).start()
+
+        self.tick = QTimer(self, interval=16, timeout=self.update)
+        self.tick.start()
+
+        self.setMouseTracking(True)
+        self._drag = None        # manual resize fallback: (edges, start global pos, start geometry)
+        self._hover_grip = False
+
+    # ---------- plain (unsynced) lyrics fallback ----------
+    def _build_plain_view(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(26, 54, 26, 10)
+        self.plain = QScrollArea()
+        self.plain.setWidgetResizable(True)
+        self.plain.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.plain.setStyleSheet(
+            "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"
+            "QScrollBar:vertical { width: 6px; background: transparent; }"
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,60); border-radius: 3px; }"
+            "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }")
+        self.plain_lbl = QLabel("")
+        self.plain_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.plain_lbl.setWordWrap(True)
+        self.plain_lbl.setStyleSheet("color: rgba(255,255,255,215); font-size: 16px;")
+        self.plain.setWidget(self.plain_lbl)
+        root.addWidget(self.plain, 1)
+        self.plain.hide()
+
+    # ---------- content ----------
+    def show_message(self, text):
+        self.lines, self.starts, self.message = [], [], text
+        self.plain.hide()
+
+    def show_plain(self, text):
+        self.show_message("")
+        self.plain_lbl.setText(text)
+        self.plain.verticalScrollBar().setValue(0)
+        self.plain.show()
+
+    def show_synced(self, parsed):
+        self.show_message("")
+        lines = []
+        for k, (t, text) in enumerate(parsed):
+            if not text.strip():
+                continue  # blank lines only mark where the previous line ends
+            nxt = parsed[k + 1][0] if k + 1 < len(parsed) else t + 6
+            lines.append(Line(text, t, nxt, seed=int(self.track[:6], 16) + k * 7919))
+        self.lines = lines
+        self.starts = [ln.start for ln in lines]
+        first = self.starts[0] if lines else 0
+        st = self.state or {}
+        self.intro = None
+        if first > 2.5 and st.get("title"):
+            self.intro = Line(st["title"], 0.0, first, seed=1, intro=True)
+
+    def set_track_colors(self):
+        idx = int(self.track[:6], 16) % len(PALETTE) if self.track else 1
+        self.accent = QColor(self.cfg["accent"] if self.cfg["accent"] != "auto" else PALETTE[idx])
+
+    # ---------- player / lyrics plumbing ----------
+    def _poll_loop(self):
+        while True:
+            self.bridge.player_state.emit(read_player(self.player))
+            time.sleep(POLL_SECONDS)
+
+    def on_player_state(self, st):
+        if st and "error" in st:
+            self.show_message(st["error"])
+            return
+        self.state = st
+        if not st:
+            if self.track is not None:
+                self.track = None
+                self.show_message("Waiting for music…")
+            return
+        key = track_key(st["artist"], st["title"])
+        if key != self.track:
+            self.track = key
+            self.set_track_colors()
+            self.show_message("Looking for lyrics…")
+            self.load_lyrics()
+
+    def load_lyrics(self, use_cache=True):
+        st = self.state
+        if not st:
+            return
+        key = self.track
+
+        def work():
+            try:
+                res, err = fetch_lyrics(st["artist"], st["title"], st["album"], st["length"], use_cache), ""
+            except Exception as e:  # network down, etc.
+                res, err = None, str(e)
+            self.bridge.lyrics_ready.emit(key, res, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_lyrics(self, key, res, err):
+        if key != self.track:
+            return
+        if err:
+            self.show_message("Couldn't reach lrclib.net\nPress R to retry")
+        elif not res:
+            self.show_message("No lyrics found")
+        elif res.get("instrumental"):
+            self.show_message("♪ Instrumental ♪")
+        elif res.get("synced") and parse_lrc(res["synced"]):
+            self.show_synced(parse_lrc(res["synced"]))
+        elif res.get("plain"):
+            self.show_plain(res["plain"])
+        else:
+            self.show_message("No lyrics found")
+
+    def current_position(self):
+        if self.fixed_pos is not None:
+            return self.fixed_pos
+        st = self.state
+        if not st:
+            return 0.0
+        pos = st["position"]
+        if st["status"] == "Playing":
+            pos += time.monotonic() - st["stamp"]
+        return pos + self.cfg["offset"]
+
+    # ---------- drawing ----------
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+
+        # background: dark with a soft glow of the song's colour
+        path = QPainterPath()
+        path.addRoundedRect(r, 18, 18)
+        a = self.cfg["bg_alpha"]
+        p.fillPath(path, QColor(12, 12, 16, a))
+        glow = QRadialGradient(QPointF(r.width() * 0.8, r.height() * 1.1), max(r.width(), r.height()) * 0.9)
+        c = QColor(self.accent)
+        c.setAlpha(int(a * 0.28))
+        glow.setColorAt(0, c)
+        c2 = QColor(c)
+        c2.setAlpha(0)
+        glow.setColorAt(1, c2)
+        p.fillPath(path, glow)
+        p.setPen(QColor(255, 255, 255, 26))
+        p.drawPath(path)
+        p.setClipPath(path)
+
+        pos = self.current_position()
+        line = self._line_at(pos)
+        self._draw_header(p, faded=line is not None and line.intro)
+        self._draw_grip(p)
+
+        if self.plain.isVisible():
+            return
+        box = QRectF(30, 50, max(10, self.width() - 60), max(10, self.height() - 92))
+        if line is not None:
+            self._draw_line(p, line, pos, box)
+            if line.intro and self.state:
+                self._draw_intro_artist(p, line, pos, box)
+        elif self.lines:
+            self._draw_dots(p, box)
+        elif self.message:
+            f = self.fonts.get(self.fonts.family("sans"), 20, QFont.Weight.Medium)
+            p.setFont(f)
+            p.setPen(QColor(255, 255, 255, 170))
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.message)
+
+    def _line_at(self, pos):
+        if self.intro and pos < self.intro.end:
+            return self.intro
+        k = bisect_right(self.starts, pos) - 1
+        if k < 0:
+            return None
+        ln = self.lines[k]
+        return ln if pos < ln.end else None
+
+    def _draw_grip(self, p):
+        """Little diagonal lines in the bottom-right corner = resize handle."""
+        p.save()
+        pen = QPen(QColor(255, 255, 255, 150 if self._hover_grip else 55))
+        pen.setWidthF(1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        W, H = self.width(), self.height()
+        for d in (6, 11, 16):
+            p.drawLine(QPointF(W - 6, H - 6 - d), QPointF(W - 6 - d, H - 6))
+        p.restore()
+
+    def _draw_header(self, p, faded):
+        st = self.state
+        if not st:
+            return
+        sans = self.fonts.family("sans")
+        p.setOpacity(0.25 if faded else 0.85)
+        p.setFont(self.fonts.get(sans, 13, QFont.Weight.Bold))
+        p.setPen(QColor(255, 255, 255))
+        fm = QFontMetricsF(p.font())
+        title = fm.elidedText(st["title"], Qt.TextElideMode.ElideRight, self.width() * 0.6)
+        p.drawText(QPointF(22, 30), title)
+        x = 22 + fm.horizontalAdvance(title) + 10
+        p.setFont(self.fonts.get(sans, 13, QFont.Weight.Normal))
+        p.setPen(self.accent)
+        fm2 = QFontMetricsF(p.font())
+        p.drawText(QPointF(x, 30), fm2.elidedText(st["artist"], Qt.TextElideMode.ElideRight,
+                                                   max(0, self.width() - x - 20)))
+        if abs(self.cfg["offset"]) > 1e-6:
+            p.setFont(self.fonts.get(sans, 11, QFont.Weight.Normal))
+            p.setPen(QColor(255, 255, 255, 110))
+            p.drawText(QPointF(22, self.height() - 14), f"offset {self.cfg['offset']:+.2f}s")
+        p.setOpacity(1)
+
+    def _draw_line(self, p, line, pos, box):
+        placed = line.layout(int(box.width()), int(box.height()), self.fonts)
+        exit_p = clamp((pos - line.exit_start) / max(0.05, line.end - line.exit_start))
+        now = time.monotonic()
+        for w in placed:
+            i = w["i"]
+            t = pos - line.reveals[i]
+            if t < 0:
+                continue
+            opacity, scale, dx, dy, rot = 1.0, 1.0, 0.0, 0.0, 0.0
+            size = 100 * w["s"]
+            if line.mode == "fade":
+                e = ease_out(clamp(t / 0.7))
+                opacity, dy = e, (1 - e) * size * 0.35
+            elif line.mode == "pop":
+                e = clamp(t / 0.32)
+                opacity = clamp(e * 3)
+                scale = 0.35 + 0.65 * ease_back(e)
+                rot = (1 - ease_out(e)) * line.tilts[i]
+            else:  # slide
+                e = ease_out(clamp(t / 0.45))
+                opacity = e
+                dx = (1 - e) * size * 0.8 * (-1 if line.flip else 1)
+
+            if exit_p > 0:
+                opacity *= 1 - exit_p
+                if line.mode == "fade":
+                    dy -= exit_p * size * 0.25
+                elif line.mode == "pop":
+                    scale *= 1 + 0.12 * exit_p
+                else:
+                    dx -= exit_p * size * 0.6 * (-1 if line.flip else 1)
+
+            hero = i == line.hero
+            if hero and t > 0.3:
+                scale *= 1 + 0.025 * math.sin(now * 3.0)
+
+            p.save()
+            p.setOpacity(opacity)
+            p.translate(box.x() + w["cx"] + dx, box.y() + w["cy"] + dy)
+            if rot:
+                p.rotate(rot)
+            p.scale(w["s"] * scale, w["s"] * scale)
+            p.setFont(w["font"])
+            p.setPen(self.accent if hero else QColor(255, 255, 255))
+            p.drawText(QPointF(-w["w"] / 2, (w["asc"] - w["desc"]) / 2), w["text"])
+            p.restore()
+
+    def _draw_intro_artist(self, p, line, pos, box):
+        e = ease_out(clamp((pos - 0.6) / 0.8)) * (1 - clamp((pos - line.exit_start) / EXIT_SECONDS))
+        p.setOpacity(e)
+        p.setFont(self.fonts.get(self.fonts.family("sans"), 16, QFont.Weight.Normal))
+        p.setPen(self.accent)
+        p.drawText(QRectF(box.x(), box.bottom() - 4, box.width(), 30),
+                   Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, self.state["artist"])
+        p.setOpacity(1)
+
+    def _draw_dots(self, p, box):
+        now = time.monotonic()
+        p.setPen(Qt.PenStyle.NoPen)
+        for k in range(3):
+            v = (math.sin(now * 2.4 - k * 0.7) + 1) / 2
+            c = QColor(self.accent)
+            c.setAlpha(int(60 + 150 * v))
+            p.setBrush(c)
+            rad = 4 + 2.5 * v
+            p.drawEllipse(QPointF(box.center().x() + (k - 1) * 22, box.center().y()), rad, rad)
+
+    # ---------- interaction ----------
+    def _apply_flags(self):
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        if self.cfg["on_top"]:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+
+    def toggle_on_top(self):
+        self.cfg["on_top"] = not self.cfg["on_top"]
+        self._apply_flags()
+        self.show()
+
+    def nudge(self, delta):
+        self.cfg["offset"] = 0.0 if delta is None else round(self.cfg["offset"] + delta, 2)
+
+    def set_alpha(self, a):
+        self.cfg["bg_alpha"] = a
+
+    # ---------- moving & resizing ----------
+    EDGE = 8      # px from the border that counts as an edge
+    GRIP = 22     # bottom-right corner handle size
+
+    def _edges_at(self, pt):
+        x, y, W, H = pt.x(), pt.y(), self.width(), self.height()
+        if x >= W - self.GRIP and y >= H - self.GRIP:
+            return Qt.Edge.RightEdge | Qt.Edge.BottomEdge
+        edges = None
+        def add(edge):
+            nonlocal edges
+            edges = edge if edges is None else edges | edge
+        if x < self.EDGE:
+            add(Qt.Edge.LeftEdge)
+        elif x > W - self.EDGE:
+            add(Qt.Edge.RightEdge)
+        if y < self.EDGE:
+            add(Qt.Edge.TopEdge)
+        elif y > H - self.EDGE:
+            add(Qt.Edge.BottomEdge)
+        return edges
+
+    @staticmethod
+    def _cursor_for(edges):
+        if edges is None:
+            return Qt.CursorShape.ArrowCursor
+        L, R = bool(edges & Qt.Edge.LeftEdge), bool(edges & Qt.Edge.RightEdge)
+        T, B = bool(edges & Qt.Edge.TopEdge), bool(edges & Qt.Edge.BottomEdge)
+        if (T and L) or (B and R):
+            return Qt.CursorShape.SizeFDiagCursor
+        if (T and R) or (B and L):
+            return Qt.CursorShape.SizeBDiagCursor
+        if L or R:
+            return Qt.CursorShape.SizeHorCursor
+        return Qt.CursorShape.SizeVerCursor
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        edges = self._edges_at(e.position().toPoint())
+        handle = self.windowHandle()
+        if edges is not None:
+            if not (handle and handle.startSystemResize(edges)):
+                self._drag = (edges, e.globalPosition().toPoint(), self.geometry())
+        elif handle:
+            handle.startSystemMove()
+
+    def mouseMoveEvent(self, e):
+        if self._drag:  # manual resize (only if the compositor refused a system resize)
+            edges, start, g0 = self._drag
+            d = e.globalPosition().toPoint() - start
+            g = QRect(g0)
+            mw, mh = self.minimumWidth(), self.minimumHeight()
+            if edges & Qt.Edge.LeftEdge:
+                g.setLeft(min(g0.left() + d.x(), g0.right() - mw))
+            if edges & Qt.Edge.RightEdge:
+                g.setRight(max(g0.right() + d.x(), g0.left() + mw))
+            if edges & Qt.Edge.TopEdge:
+                g.setTop(min(g0.top() + d.y(), g0.bottom() - mh))
+            if edges & Qt.Edge.BottomEdge:
+                g.setBottom(max(g0.bottom() + d.y(), g0.top() + mh))
+            self.setGeometry(g)
+            return
+        pt = e.position().toPoint()
+        self.setCursor(self._cursor_for(self._edges_at(pt)))
+        self._hover_grip = pt.x() >= self.width() - self.GRIP and pt.y() >= self.height() - self.GRIP
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+
+    def leaveEvent(self, e):
+        self._hover_grip = False
+        self.unsetCursor()
+
+    def wheelEvent(self, e):
+        """Ctrl + scroll = grow/shrink the window around its centre."""
+        if not e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return
+        self.scale_window(1.1 if e.angleDelta().y() > 0 else 1 / 1.1)
+
+    def scale_window(self, f):
+        g = self.geometry()
+        w = max(self.minimumWidth(), int(g.width() * f))
+        h = max(self.minimumHeight(), int(g.height() * f))
+        c = g.center()
+        self.setGeometry(c.x() - w // 2, c.y() - h // 2, w, h)
+
+    def contextMenuEvent(self, e):
+        m = QMenu(self)
+        on_top = QAction("Always on top", m, checkable=True, checked=self.cfg["on_top"])
+        on_top.triggered.connect(self.toggle_on_top)
+        m.addAction(on_top)
+        m.addSeparator()
+        m.addAction("Lyrics are late  (+0.25s)", lambda: self.nudge(0.25))
+        m.addAction("Lyrics are early (−0.25s)", lambda: self.nudge(-0.25))
+        m.addAction("Reset offset", lambda: self.nudge(None))
+        m.addAction("Re-fetch lyrics", self.refetch)
+        size = m.addMenu("Size")
+        size.addAction("Bigger   (Ctrl+scroll up)", lambda: self.scale_window(1.15))
+        size.addAction("Smaller  (Ctrl+scroll down)", lambda: self.scale_window(1 / 1.15))
+        size.addSeparator()
+        for name, (w, h) in (("Small bar", (520, 200)), ("Medium", (640, 400)),
+                             ("Large", (960, 600)), ("Tall", (380, 620))):
+            size.addAction(name, lambda w=w, h=h: self.resize(w, h))
+        sub = m.addMenu("Background")
+        for name, a in (("Solid", 250), ("Normal", 215), ("Glassy", 150), ("Very see-through", 90)):
+            act = QAction(name, sub, checkable=True, checked=self.cfg["bg_alpha"] == a)
+            act.triggered.connect(lambda _, a=a: self.set_alpha(a))
+            sub.addAction(act)
+        m.addSeparator()
+        m.addAction("Quit", self.close)
+        m.exec(e.globalPos())
+
+    def refetch(self):
+        self.show_message("Looking for lyrics…")
+        self.load_lyrics(use_cache=False)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
+            self.close()
+        elif k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self.nudge(0.25)
+        elif k in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+            self.nudge(-0.25)
+        elif k == Qt.Key.Key_0:
+            self.nudge(None)
+        elif k == Qt.Key.Key_T:
+            self.toggle_on_top()
+        elif k == Qt.Key.Key_R:
+            self.refetch()
+        elif k == Qt.Key.Key_BracketRight:
+            self.scale_window(1.1)
+        elif k == Qt.Key.Key_BracketLeft:
+            self.scale_window(1 / 1.1)
+
+    def closeEvent(self, e):
+        g = self.geometry()
+        self.cfg.update(x=g.x(), y=g.y(), w=g.width(), h=g.height())
+        save_config(self.cfg)
+        e.accept()
+        QApplication.quit()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Floating kinetic-lyrics window for MPRIS players.")
+    ap.add_argument("--player", help="only follow this player (see `playerctl -l`), e.g. spotify")
+    ap.add_argument("--wayland", action="store_true", help="run natively on Wayland instead of XWayland")
+    args = ap.parse_args()
+
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP)
+    app.setDesktopFileName(APP)
+    w = LyricsWindow(load_config(), args.player)
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

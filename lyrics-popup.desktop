@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lyrics Popup
+GenericName=Lyrics Viewer
+Comment=Floating kinetic lyrics for whatever is playing
+Exec=lyrics-popup
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+Keywords=lyrics;music;karaoke;spotify;
+StartupWMClass=lyrics-popup
