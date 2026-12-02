@@ -12,7 +12,8 @@ the pace of the song.
 ## Features
 
 - **Works with any player** that supports MPRIS: Spotify, YouTube or YouTube Music in a browser, Elisa, Strawberry, VLC, Rhythmbox, mpv (with `mpv-mpris`), and more
-- **Synced lyrics** from [lrclib.net](https://lrclib.net). It's free and needs no account, and lyrics are cached locally. It picks the version whose length matches your song, and uses word-by-word timing when available
+- **Word-perfect timing when possible.** It checks NetEase Cloud Music first, which has exact timing for every word on a lot of songs (English included). Otherwise it uses synced lyrics from [lrclib.net](https://lrclib.net), which is free and needs no account. It always picks the version whose length matches your song, and lyrics are cached locally
+- **Smarter guessing** for songs that only have line timing: words are paced by syllables, so "beautiful" gets three beats and "through" gets one
 - **Kinetic layouts.** Long or important words are big and heavy, and filler words are tiny. The biggest word in each line gets the song's colour
 - **Motion that matches the line.** Fast lines pop in, slow lines fade up in a serif font, and medium lines slide in
 - **Different angles.** A line can be flat, tilted as a whole, set in rows that zig-zag at different angles, or have its biggest word turned sideways up the edge. Calm lines tilt gently and energetic ones go harder
@@ -75,6 +76,12 @@ and window moving work reliably on KDE, GNOME and Hyprland.
 Settings are saved in `~/.config/lyrics-popup.json`. To use a fixed colour
 instead of a different one for each song, set `"accent": "#7dd3fc"` there.
 The lyrics cache lives in `~/.cache/lyrics-popup/`.
+
+## Lyrics sources
+
+1. **NetEase Cloud Music**, for word-by-word (YRC) lyrics. This is an unofficial API, so it could stop working at any time. If it does, the app quietly falls back to lrclib. You can turn it off in right-click → Timing → *Use NetEase word timing*, and the same menu shows where the current song's lyrics came from.
+2. **[lrclib.net](https://lrclib.net)**, for line-synced lyrics.
+3. NetEase's line-synced lyrics, as a last resort.
 
 ## Updating
 

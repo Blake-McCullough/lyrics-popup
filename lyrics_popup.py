@@ -6,7 +6,8 @@ big and small words, mixed fonts, motion that follows the pace of the song.
 
 Works with any MPRIS player: Spotify, YouTube Music in a browser, Elisa,
 Strawberry, VLC, mpv (with mpv-mpris), Rhythmbox, etc.
-Lyrics come from https://lrclib.net (free, no account needed).
+Lyrics come from NetEase Cloud Music (word-by-word timing, when it has the song)
+and https://lrclib.net (free, no account needed).
 
 Needs:  sudo pacman -S --needed python-pyqt6 playerctl
 
@@ -65,6 +66,7 @@ DEFAULT_CONFIG = {
     "x": None, "y": None, "w": 640, "h": 400,
     "on_top": True, "bg_alpha": 215, "offset": 0.0,
     "auto_update_check": True,
+    "netease": True,       # try NetEase word-by-word lyrics first
     "controls": "hover",   # media buttons: "hover", "always" or "off"
     "accent": "auto",   # or a colour like "#7dd3fc"
 }
@@ -181,15 +183,54 @@ def track_key(artist, title):
     return hashlib.sha1(f"{artist}|{title}".lower().encode()).hexdigest()
 
 
-def fetch_lyrics(artist, title, album, length, use_cache=True):
-    """Returns {"synced": str|None, "plain": str|None, "instrumental": bool} or None."""
-    cache_file = CACHE_DIR / f"{track_key(artist, title)}-v2.json"
+def fetch_lyrics(artist, title, album, length, use_cache=True, use_netease=True):
+    """Find lyrics, best timing first:
+      1. NetEase Cloud Music word-by-word lyrics (exact time for every word)
+      2. lrclib.net synced lyrics (time for every line)
+      3. NetEase line-synced lyrics
+    Returns {"yrc", "synced", "plain", "instrumental", "source"} or None.
+    """
+    suffix = "" if use_netease else "-lrclib"
+    cache_file = CACHE_DIR / f"{track_key(artist, title)}-v3{suffix}.json"
     if use_cache and cache_file.exists():
         try:
             return json.loads(cache_file.read_text())
         except ValueError:
             pass
 
+    result, ne, lrclib_error = None, None, None
+    if use_netease:
+        try:
+            ne = fetch_netease(artist, title, length)
+        except Exception:
+            ne = None  # unofficial API: if it breaks, just fall back to lrclib
+        if ne and ne.get("yrc"):
+            result = {"yrc": ne["yrc"], "synced": ne.get("lrc"), "plain": None,
+                      "instrumental": False, "source": "NetEase (word timing)"}
+    if not result:
+        try:
+            data = _fetch_lrclib(artist, title, album, length)
+        except Exception as e:
+            data, lrclib_error = None, e
+        if data:
+            result = {"synced": data.get("syncedLyrics"), "plain": data.get("plainLyrics"),
+                      "instrumental": bool(data.get("instrumental")), "source": "lrclib"}
+    if not result and ne and ne.get("lrc"):
+        result = {"synced": ne["lrc"], "plain": None, "instrumental": False, "source": "NetEase"}
+    if not result:
+        if lrclib_error:
+            raise lrclib_error
+        return None
+
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(result))
+    except OSError:
+        pass
+    return result
+
+
+def _fetch_lrclib(artist, title, album, length):
     api = "https://lrclib.net/api"
     q = urllib.parse.urlencode
     data = None
@@ -206,24 +247,152 @@ def fetch_lyrics(artist, title, album, length, use_cache=True):
     if not data:
         clean = _clean_title(title)
         data = _pick(_http_json(f"{api}/search?{q({'q': f'{artist} {clean}'.strip()})}"), length)
-    if not data:
-        return None
+    return data
 
-    result = {
-        "synced": data.get("syncedLyrics"),
-        "plain": data.get("plainLyrics"),
-        "instrumental": bool(data.get("instrumental")),
-    }
-    try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps(result))
-    except OSError:
-        pass
-    return result
+
+# ---- NetEase Cloud Music (unofficial API; may stop working at any time) ----
+NE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/124.0 Safari/537.36",
+    "Referer": "https://music.163.com/",
+}
+NE_INSTRUMENTAL = ("纯音乐", "此歌曲为没有填词的纯音乐")
+
+
+def _ne_request(url, form=None):
+    body = urllib.parse.urlencode(form).encode() if form else None
+    req = urllib.request.Request(url, data=body, headers=NE_HEADERS)
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _norm(text):
+    text = _clean_title(text).lower()
+    text = re.sub(r"[^\w\s]", "", text)
+    return " ".join(text.split())
+
+
+def _ne_songs(query):
+    for url in ("https://music.163.com/api/search/get/web",
+                "https://music.163.com/api/cloudsearch/pc"):
+        try:
+            res = _ne_request(url, {"s": query, "type": 1, "limit": 15, "offset": 0})
+        except (OSError, ValueError):
+            continue
+        songs = ((res or {}).get("result") or {}).get("songs") or []
+        if songs:
+            return songs
+    return []
+
+
+def _ne_best_match(songs, artist, title, length):
+    """Same title, same artist, and (when known) the same length, so the timing fits."""
+    want_t, want_a = _norm(title), _norm(artist)
+    best, best_score = None, None
+    for song in songs:
+        name = _norm(song.get("name", ""))
+        artists = [_norm(a.get("name", "")) for a in (song.get("artists") or song.get("ar") or [])]
+        dur = (song.get("duration") or song.get("dt") or 0) / 1000
+        title_ok = name == want_t or (min(len(name), len(want_t)) >= 3 and (want_t in name or name in want_t))
+        artist_ok = not want_a or any(a and (a in want_a or want_a in a) for a in artists)
+        if not (title_ok and artist_ok):
+            continue
+        diff = abs(dur - length) if (length and dur) else 0
+        if diff > 3:
+            continue  # a different version (radio edit, live...) would be out of sync
+        score = diff + (0 if name == want_t else 1)
+        if best is None or score < best_score:
+            best, best_score = song, score
+    return best
+
+
+def fetch_netease(artist, title, length):
+    """Return {"yrc": str|None, "lrc": str|None} for a matching song, or None."""
+    song = _ne_best_match(_ne_songs(f"{_clean_title(title)} {artist}".strip()), artist, title, length)
+    if not song:
+        return None
+    sid = song["id"]
+    line_lrc = None
+    for url in (f"https://music.163.com/api/song/lyric/v1?id={sid}&cp=false&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1",
+                f"https://music.163.com/api/song/lyric?id={sid}&os=pc&lv=-1&kv=-1&tv=-1&yv=-1"):
+        try:
+            res = _ne_request(url)
+        except (OSError, ValueError):
+            continue
+        yrc = (((res or {}).get("yrc") or {}).get("lyric") or "").strip()
+        lrc = (((res or {}).get("lrc") or {}).get("lyric") or "").strip()
+        if any(mark in lrc for mark in NE_INSTRUMENTAL):
+            return None
+        if yrc and any(text for _, text, _ in parse_yrc(yrc)):
+            return {"yrc": yrc, "lrc": lrc or None}
+        if lrc and any(text for _, text, _ in parse_lrc(lrc)):
+            line_lrc = line_lrc or lrc
+    return {"yrc": None, "lrc": line_lrc} if line_lrc else None
 
 
 TIMESTAMP = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
 WORD_STAMP = re.compile(r"<(\d+):(\d+(?:[.:]\d+)?)>")
+
+
+# Credit lines NetEase puts at the top ("作词 : ...", "Composer: ...")
+CREDIT = re.compile(r"^\s*(作词|作曲|编曲|制作人|制作|混音|母带|录音|和声|吉他|贝斯|鼓|弦乐|监制|出品|发行|OP|SP|"
+                    r"lyricist|lyrics by|written by|composer|composed by|producer|produced by|"
+                    r"arranger|arranged by|mixed by|mastered by|recorded by)\s*[:：]", re.I)
+YRC_LINE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+YRC_WORD = re.compile(r"\((\d+),(\d+),-?\d+\)")
+
+
+def _is_cjk(ch):
+    return ord(ch) > 0x2E80
+
+
+def parse_yrc(text):
+    """NetEase word-by-word lyrics -> [(line start, text, [word start, ...]), ...]
+
+    Format: [lineStart,lineDur](wordStart,wordDur,0)Word (wordStart,wordDur,0)word ...
+    (all in milliseconds). Pieces of one word (syllables) are joined back together.
+    """
+    entries = []  # (start, end, text, times)
+    for raw in text.splitlines():
+        m = YRC_LINE.match(raw.strip())
+        if not m:
+            continue  # JSON credit lines etc.
+        start, dur = int(m.group(1)) / 1000, int(m.group(2)) / 1000
+        parts = YRC_WORD.split(m.group(3))   # [before, start, dur, text, start, dur, text, ...]
+        words, times, cur, cur_t = [], [], "", 0.0
+        for k in range(1, len(parts) - 2, 3):
+            t0, d, piece = int(parts[k]) / 1000, int(parts[k + 1]) / 1000, parts[k + 2]
+            n = max(1, len(piece))
+            for i, ch in enumerate(piece):
+                if ch.isspace():
+                    if cur:
+                        words.append(cur)
+                        times.append(cur_t)
+                        cur = ""
+                    continue
+                if not cur:
+                    cur_t = t0 + d * i / n
+                cur += ch
+            if cur and any(_is_cjk(c) for c in cur):   # CJK: each piece is its own word
+                words.append(cur)
+                times.append(cur_t)
+                cur = ""
+        if cur:
+            words.append(cur)
+            times.append(cur_t)
+        line = " ".join(words)
+        if not words or CREDIT.match(line):
+            continue
+        entries.append((start, start + dur, line, times))
+
+    entries.sort(key=lambda e: e[0])
+    out = []
+    for k, (start, end, line, times) in enumerate(entries):
+        out.append((start, line, times))
+        nxt = entries[k + 1][0] if k + 1 < len(entries) else end + 10
+        if nxt - end > 2.0:
+            out.append((end + 0.6, "", None))   # clear the screen during breaks
+    return out
 
 
 def _secs(m, s):
@@ -256,6 +425,8 @@ def parse_lrc(text):
             lyric = " ".join(words)
         else:
             lyric = body.strip()
+        if CREDIT.match(lyric):
+            lyric = ""
         for m, s in stamps:
             lines.append((_secs(m, s), lyric, word_times))
     lines.sort(key=lambda x: x[0])
@@ -370,6 +541,23 @@ def split_words(text):
     return words
 
 
+def syllables(word):
+    """Rough syllable count, used to guess how long each word takes to sing."""
+    if any(_is_cjk(c) for c in word):
+        return sum(1 for c in word if _is_cjk(c)) or 1
+    w = re.sub(r"[^a-z]", "", word.lower())
+    if not w:
+        return 1
+    n = len(re.findall(r"[aeiouy]+", w))
+    if n > 1 and w.endswith("e") and not w.endswith(("le", "ee", "ye", "ie")):
+        n -= 1                      # silent e: "time", "love"
+    if n > 1 and w.endswith("ed") and not w.endswith(("ted", "ded")):
+        n -= 1                      # "walked", "played"
+    if n > 1 and w.endswith("es") and not w.endswith(("ses", "zes", "ches", "shes", "ges", "ces", "xes")):
+        n -= 1                      # "times", "eyes"
+    return max(1, n)
+
+
 def word_weight(word, i, n, rnd):
     core = re.sub(r"[^\w']", "", word).lower()
     w = 1.0
@@ -411,7 +599,7 @@ class Line:
             # across most of the gap to the next line. If that gap is long (a break
             # follows), assume a relaxed singing pace instead.
             span = max(0.25, min(dur * 0.85, n * 0.6 + 0.3))
-            lens = [len(w) + 2 for w in words]
+            lens = [syllables(w) + 0.5 for w in words]   # by syllables, plus a little gap
             total = sum(lens)
             acc, self.reveals = 0, []
             for ln in lens:
@@ -636,6 +824,7 @@ class LyricsWindow(QWidget):
         self.track = None
         self.lines = []          # [Line] (only lines with text)
         self._parsed = None
+        self.lyrics_source = ""
         self.starts = []
         self.intro = None
         self.message = "Waiting for music…"
@@ -781,7 +970,8 @@ class LyricsWindow(QWidget):
 
         def work():
             try:
-                res, err = fetch_lyrics(st["artist"], st["title"], st["album"], st["length"], use_cache), ""
+                res, err = fetch_lyrics(st["artist"], st["title"], st["album"], st["length"], use_cache,
+                                        use_netease=self.cfg.get("netease", True)), ""
             except Exception as e:  # network down, etc.
                 res, err = None, str(e)
             self.bridge.lyrics_ready.emit(key, res, err)
@@ -791,14 +981,22 @@ class LyricsWindow(QWidget):
     def on_lyrics(self, key, res, err):
         if key != self.track:
             return
+        self.lyrics_source = (res or {}).get("source", "")
+        parsed = None
+        if res and res.get("yrc"):
+            parsed = parse_yrc(res["yrc"])
+        if res and not parsed and res.get("synced"):
+            parsed = parse_lrc(res["synced"])
+        if parsed and not any(text for _, text, _ in parsed):
+            parsed = None
         if err:
-            self.show_message("Couldn't reach lrclib.net\nPress R to retry")
+            self.show_message("Couldn't reach the lyrics sites\nPress R to retry")
         elif not res:
             self.show_message("No lyrics found")
         elif res.get("instrumental"):
             self.show_message("♪ Instrumental ♪")
-        elif res.get("synced") and parse_lrc(res["synced"]):
-            self.show_synced(parse_lrc(res["synced"]))
+        elif parsed:
+            self.show_synced(parsed)
         elif res.get("plain"):
             self.show_plain(res["plain"])
         else:
@@ -1187,6 +1385,11 @@ class LyricsWindow(QWidget):
         save_config(self.cfg)
         self.show_toast(f"This song: {self.song_offset():+.2f}s", 1.5)
 
+    def toggle_netease(self):
+        self.cfg["netease"] = not self.cfg.get("netease", True)
+        save_config(self.cfg)
+        self.refetch()
+
     def toggle_whole_lines(self):
         self.cfg["whole_lines"] = not self.cfg.get("whole_lines", False)
         save_config(self.cfg)
@@ -1316,6 +1519,13 @@ class LyricsWindow(QWidget):
         sync.addAction("Lyrics are late (this song)   +", lambda: self.nudge(0.25))
         sync.addAction("Lyrics are early (this song)  −", lambda: self.nudge(-0.25))
         sync.addAction("Reset this song   0", lambda: self.nudge(None))
+        ne = QAction("Use NetEase word timing", sync, checkable=True, checked=self.cfg.get("netease", True))
+        ne.triggered.connect(self.toggle_netease)
+        sync.addAction(ne)
+        if self.lyrics_source:
+            src = sync.addAction(f"Lyrics from: {self.lyrics_source}")
+            src.setEnabled(False)
+        sync.addSeparator()
         whole = QAction("Show whole line at once", sync, checkable=True,
                         checked=self.cfg.get("whole_lines", False))
         whole.triggered.connect(self.toggle_whole_lines)
