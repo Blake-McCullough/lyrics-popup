@@ -19,6 +19,7 @@ Controls:
   0                 reset offset
   T                 toggle always on top
   R                 re-fetch lyrics
+  U                 check for updates / install the waiting update
   Esc / Q           quit
 """
 import argparse
@@ -54,10 +55,13 @@ CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / f"{APP}.json"
 USER_AGENT = "lyrics-popup/1.0 (personal desktop lyrics viewer)"
 POLL_SECONDS = 0.5         # how often we ask the player what's going on
+UPDATE_CHECK_HOURS = 6     # how often to look for updates on GitHub
+REPO_DIR = Path(__file__).resolve().parent
 
 DEFAULT_CONFIG = {
     "x": None, "y": None, "w": 640, "h": 400,
     "on_top": True, "bg_alpha": 215, "offset": 0.0,
+    "auto_update_check": True,
     "accent": "auto",   # or a colour like "#7dd3fc"
 }
 
@@ -225,6 +229,62 @@ def parse_lrc(text):
 
 
 # --------------------------------------------------------------------------
+# Self-update (the app lives in a git clone of its repo; updating = git pull)
+# --------------------------------------------------------------------------
+def _git(*args, timeout=30):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true", SSH_ASKPASS="true")
+    return subprocess.run(["git", "-C", str(REPO_DIR), *args], capture_output=True,
+                          text=True, timeout=timeout, env=env)
+
+
+def is_git_install():
+    return (REPO_DIR / ".git").exists()
+
+
+def current_version():
+    try:
+        r = _git("log", "-1", "--format=%h (%cs)", timeout=5)
+        return r.stdout.strip() if r.returncode == 0 else "unknown"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+def check_for_update():
+    """Return (number of new commits, error message)."""
+    if not is_git_install():
+        return 0, "Not installed from git. Reinstall with install.sh to get updates."
+    try:
+        r = _git("fetch", "--quiet")
+        if r.returncode:
+            return 0, "Couldn't reach GitHub: " + (r.stderr.strip().splitlines() or ["unknown error"])[-1]
+        r = _git("rev-list", "--count", "HEAD..@{u}")
+        if r.returncode:
+            return 0, "This copy isn't tracking a GitHub branch."
+        return int(r.stdout.strip() or 0), ""
+    except FileNotFoundError:
+        return 0, "git is not installed."
+    except subprocess.TimeoutExpired:
+        return 0, "Timed out talking to GitHub."
+
+
+def apply_update():
+    """git pull. Return (ok, message)."""
+    try:
+        r = _git("pull", "--ff-only", "--quiet", timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    if r.returncode:
+        err = (r.stderr.strip().splitlines() or ["unknown error"])[-1]
+        return False, f"Update failed: {err}"
+    return True, "Updated to " + current_version()
+
+
+def restart_app():
+    script = str(Path(__file__).resolve())
+    os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+
+
+# --------------------------------------------------------------------------
 # Kinetic typography
 # --------------------------------------------------------------------------
 STOP_WORDS = set("""
@@ -339,19 +399,25 @@ class Line:
         self.tilts = [rnd.uniform(-14, 14) for _ in words]
         heavy = max(range(n), key=lambda i: self.words[i][1]) if n else -1
         self.hero = heavy if n >= 3 and self.words[heavy][1] > 1.15 else -1
+        # Angles: flat, whole line tilted, rows zig-zagging, or the big word
+        # turned sideways up the edge. Calm lines get gentler angles.
+        big = 1.0 if self.mode == "pop" else 0.75 if self.mode == "slide" else 0.5
+        if intro:
+            self.angle_style, self.angle = "tilt", rnd.choice([-1, 1]) * rnd.uniform(3, 6)
+        else:
+            options = [("flat", 4), ("tilt", 3), ("zigzag", 2 if n >= 2 else 0),
+                       ("sideways", 3 if n >= 3 and self.hero >= 0 else 0)]
+            names, weights = zip(*[o for o in options if o[1] > 0])
+            self.angle_style = rnd.choices(names, weights)[0]
+            self.angle = rnd.choice([-1, 1]) * rnd.uniform(5, 14) * big
+        self.row_angles = [rnd.choice([-1, 1]) * rnd.uniform(4, 11) * big for _ in range(6)]
+        if rnd.random() < 0.7:  # zig-zag: alternate directions row to row
+            sign = 1 if self.row_angles[0] > 0 else -1
+            self.row_angles = [abs(a) * sign * (-1) ** k for k, a in enumerate(self.row_angles)]
         self._layout_key = None
         self.placed = []
 
-    def layout(self, W, H, fonts):
-        """Place words in rows inside a W x H box. Cached per size."""
-        if self._layout_key == (W, H):
-            return self.placed
-        self._layout_key = (W, H)
-        n = len(self.words)
-        if not n:
-            self.placed = []
-            return []
-
+    def _measure(self, fonts):
         family = fonts.family(self.family_kind)
         m = []  # per word: font, width, ascent, descent (at base size)
         for text, wt in self.words:
@@ -362,17 +428,93 @@ class Line:
             f = fonts.get(family, int(100 * wt), weight)
             fm = QFontMetricsF(f)
             m.append((f, fm.horizontalAdvance(text), fm.ascent(), fm.descent()))
+        return m
 
-        # How many rows? Wider window -> fewer rows
+    def layout(self, W, H, fonts):
+        """Place words inside a W x H box (centres + rotation). Cached per size."""
+        if self._layout_key == (W, H):
+            return self.placed
+        self._layout_key = (W, H)
+        if not self.words:
+            self.placed = []
+            return []
+        m = self._measure(fonts)
+        all_idx = list(range(len(self.words)))
+        style = self.angle_style
+
+        if style == "sideways":
+            # hero word runs up (or down) one side, the rest fills the remaining space
+            h = self.hero
+            f, w, asc, desc = m[h]
+            sv = min(H * 0.96 / w, W * 0.32 / (asc + desc))
+            strip = (asc + desc) * sv
+            gap = strip * 0.12
+            rest = [i for i in all_idx if i != h]
+            RW = max(10, W - strip - gap)
+            placed = self._place_rows(rest, m, RW, H)
+            on_left = self.flip
+            if on_left:
+                for d in placed:
+                    d["cx"] += strip + gap
+            sx = strip / 2 if on_left else W - strip / 2
+            placed.append(self._item(h, m, sv, sx, H / 2, -90 if on_left else 90, row=-1))
+        elif style == "tilt":
+            a = math.radians(abs(self.angle))
+            c, s_ = math.cos(a), math.sin(a)
+            k = min(W / (W * c + H * s_), H / (W * s_ + H * c))
+            iw, ih = W * k, H * k
+            placed = self._place_rows(all_idx, m, iw, ih)
+            for d in placed:
+                d["cx"] += (W - iw) / 2
+                d["cy"] += (H - ih) / 2
+            self._rotate(placed, W / 2, H / 2, self.angle)
+        elif style == "zigzag":
+            k = 0.86  # leave room for the rotated rows
+            placed = self._place_rows(all_idx, m, W * k, H * k)
+            rows = {}
+            for d in placed:
+                d["cx"] += W * (1 - k) / 2
+                d["cy"] += H * (1 - k) / 2
+                rows.setdefault(d["row"], []).append(d)
+            for r, items in rows.items():
+                left = min(d["cx"] - d["w"] * d["s"] / 2 for d in items)
+                right = max(d["cx"] + d["w"] * d["s"] / 2 for d in items)
+                cy = sum(d["cy"] for d in items) / len(items)
+                self._rotate(items, (left + right) / 2, cy, self.row_angles[r % len(self.row_angles)])
+        else:
+            placed = self._place_rows(all_idx, m, W, H)
+
+        self.placed = placed
+        return placed
+
+    def _item(self, i, m, s, cx, cy, rot, row):
+        f, w, asc, desc = m[i]
+        return {"i": i, "font": f, "text": self.words[i][0], "s": s,
+                "w": w, "asc": asc, "desc": desc, "cx": cx, "cy": cy, "rot": rot, "row": row}
+
+    @staticmethod
+    def _rotate(items, ox, oy, deg):
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        for d in items:
+            x, y = d["cx"] - ox, d["cy"] - oy
+            d["cx"], d["cy"] = ox + x * c - y * s, oy + x * s + y * c
+            d["rot"] += deg
+
+    def _place_rows(self, idxs, m, W, H):
+        """Flat row layout of the given words inside a W x H box."""
+        n = len(idxs)
+        if not n:
+            return []
         rows_n = int(clamp(round(math.sqrt(n) * 1.15 * (H / W) * 1.7), 1, min(n, 5)))
-        lens = [m[i][1] for i in range(n)]
+        lens = [m[i][1] for i in idxs]
         target = sum(lens) / rows_n
         rows, acc = [[]], 0.0
-        for i in range(n):
-            if rows[-1] and len(rows) < rows_n and acc + lens[i] / 2 > target * len(rows):
+        for k, i in enumerate(idxs):
+            if rows[-1] and len(rows) < rows_n and acc + lens[k] / 2 > target * len(rows):
                 rows.append([])
             rows[-1].append(i)
-            acc += lens[i]
+            acc += lens[k]
 
         space = 26
         row_w = [sum(m[i][1] for i in r) + space * (len(r) - 1) for r in rows]
@@ -395,25 +537,19 @@ class Line:
         placed = []
         y = (H - total) / 2
         R = len(rows)
-        for r, (idxs, s) in enumerate(zip(rows, scales)):
+        for r, (ids, s) in enumerate(zip(rows, scales)):
             width = row_w[r] * s
-            if self.style == "center" or self.style == "block":
+            if self.style in ("center", "block"):
                 x = (W - width) / 2
             else:  # cascade: staircase across the box
                 frac = r / (R - 1) if R > 1 else 0.5
                 x = (W - width) * (1 - frac if self.flip else frac)
             baseline = y + row_asc[r] * s
-            for i in idxs:
+            for i in ids:
                 f, w, asc, desc = m[i]
-                placed.append({
-                    "i": i, "font": f, "text": self.words[i][0], "s": s,
-                    "w": w, "asc": asc, "desc": desc,
-                    "cx": x + w * s / 2,
-                    "cy": baseline - (asc - desc) * s / 2,
-                })
+                placed.append(self._item(i, m, s, x + w * s / 2, baseline - (asc - desc) * s / 2, 0.0, r))
                 x += (w + space) * s
             y += row_h[r] * s * (1 + gap)
-        self.placed = placed
         return placed
 
 
@@ -444,6 +580,8 @@ class FontCache:
 class Bridge(QObject):
     player_state = pyqtSignal(object)
     lyrics_ready = pyqtSignal(str, object, str)   # key, result, error
+    update_checked = pyqtSignal(int, str, bool)    # new commits, error, manual?
+    update_applied = pyqtSignal(bool, str)         # ok, message
 
 
 class LyricsWindow(QWidget):
@@ -474,6 +612,8 @@ class LyricsWindow(QWidget):
         self.bridge = Bridge()
         self.bridge.player_state.connect(self.on_player_state)
         self.bridge.lyrics_ready.connect(self.on_lyrics)
+        self.bridge.update_checked.connect(self.on_update_checked)
+        self.bridge.update_applied.connect(self.on_update_applied)
         if poll:
             threading.Thread(target=self._poll_loop, daemon=True).start()
 
@@ -483,6 +623,17 @@ class LyricsWindow(QWidget):
         self.setMouseTracking(True)
         self._drag = None        # manual resize fallback: (edges, start global pos, start geometry)
         self._hover_grip = False
+
+        # updates
+        self.updates_waiting = 0
+        self.toast = None            # (text, until monotonic time)
+        self.banner_rect = None      # clickable "update available" bar
+        self.updating = False
+        self.update_timer = QTimer(self, interval=UPDATE_CHECK_HOURS * 3600 * 1000,
+                                   timeout=lambda: self.start_update_check(manual=False))
+        if poll and cfg.get("auto_update_check", True) and is_git_install():
+            QTimer.singleShot(8000, lambda: self.start_update_check(manual=False))
+            self.update_timer.start()
 
     # ---------- plain (unsynced) lyrics fallback ----------
     def _build_plain_view(self):
@@ -628,6 +779,7 @@ class LyricsWindow(QWidget):
         line = self._line_at(pos)
         self._draw_header(p, faded=line is not None and line.intro)
         self._draw_grip(p)
+        self._draw_update_bar(p)
 
         if self.plain.isVisible():
             return
@@ -652,6 +804,97 @@ class LyricsWindow(QWidget):
             return None
         ln = self.lines[k]
         return ln if pos < ln.end else None
+
+    def _draw_update_bar(self, p):
+        """Bottom pill: 'update available' (clickable) or a short status toast."""
+        self.banner_rect = None
+        now = time.monotonic()
+        if self.toast and now > self.toast[1]:
+            self.toast = None
+        if self.toast:
+            text, clickable = self.toast[0], False
+        elif self.updates_waiting and not self.updating:
+            n = self.updates_waiting
+            text, clickable = f"⬆  Update available ({n} new change{'s' if n != 1 else ''}). Click to update", True
+        else:
+            return
+        p.save()
+        f = self.fonts.get(self.fonts.family("sans"), 12, QFont.Weight.DemiBold)
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, self.width() - 80)
+        w, h = fm.horizontalAdvance(text) + 28, 26
+        r = QRectF((self.width() - w) / 2, self.height() - h - 10, w, h)
+        bg = QColor(self.accent) if clickable else QColor(255, 255, 255, 40)
+        if clickable:
+            bg.setAlpha(230)
+        path = QPainterPath()
+        path.addRoundedRect(r, h / 2, h / 2)
+        p.fillPath(path, bg)
+        p.setPen(QColor(10, 10, 14) if clickable else QColor(255, 255, 255, 220))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+        p.restore()
+        if clickable:
+            self.banner_rect = r
+
+    def show_toast(self, text, seconds=4):
+        self.toast = (text, time.monotonic() + seconds)
+
+    # ---------- updates ----------
+    def start_update_check(self, manual=True):
+        if self.updating:
+            return
+        if manual:
+            self.show_toast("Checking for updates…", 30)
+
+        def work():
+            n, err = check_for_update()
+            self.bridge.update_checked.emit(n, err, manual)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_update_checked(self, n, err, manual):
+        self.updates_waiting = n
+        if manual:
+            if err:
+                self.show_toast(err, 7)
+            elif n == 0:
+                self.show_toast(f"You're up to date: {current_version()}")
+            else:
+                self.toast = None
+
+    def start_update(self):
+        if self.updating:
+            return
+        self.updating = True
+        self.show_toast("Updating…", 120)
+
+        def work():
+            ok, msg = apply_update()
+            self.bridge.update_applied.emit(ok, msg)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_update_applied(self, ok, msg):
+        self.updating = False
+        if not ok:
+            self.show_toast(msg, 8)
+            return
+        self.updates_waiting = 0
+        self.show_toast(msg + ". Restarting…", 5)
+        QTimer.singleShot(1200, self.restart)
+
+    def restart(self):
+        g = self.geometry()
+        self.cfg.update(x=g.x(), y=g.y(), w=g.width(), h=g.height())
+        save_config(self.cfg)
+        restart_app()
+
+    def toggle_auto_update(self):
+        self.cfg["auto_update_check"] = not self.cfg.get("auto_update_check", True)
+        if self.cfg["auto_update_check"]:
+            self.update_timer.start()
+            self.start_update_check(manual=False)
+        else:
+            self.update_timer.stop()
 
     def _draw_grip(self, p):
         """Little diagonal lines in the bottom-right corner = resize handle."""
@@ -728,8 +971,8 @@ class LyricsWindow(QWidget):
             p.save()
             p.setOpacity(opacity)
             p.translate(box.x() + w["cx"] + dx, box.y() + w["cy"] + dy)
-            if rot:
-                p.rotate(rot)
+            if rot or w["rot"]:
+                p.rotate(w["rot"] + rot)
             p.scale(w["s"] * scale, w["s"] * scale)
             p.setFont(w["font"])
             p.setPen(self.accent if hero else QColor(255, 255, 255))
@@ -813,6 +1056,9 @@ class LyricsWindow(QWidget):
     def mousePressEvent(self, e):
         if e.button() != Qt.MouseButton.LeftButton:
             return
+        if self.banner_rect and self.banner_rect.contains(e.position()):
+            self.start_update()
+            return
         edges = self._edges_at(e.position().toPoint())
         handle = self.windowHandle()
         if edges is not None:
@@ -884,6 +1130,18 @@ class LyricsWindow(QWidget):
             act.triggered.connect(lambda _, a=a: self.set_alpha(a))
             sub.addAction(act)
         m.addSeparator()
+        upd = m.addMenu("Updates")
+        if self.updates_waiting:
+            upd.addAction(f"Update now ({self.updates_waiting} new)", self.start_update)
+        upd.addAction("Check for updates", self.start_update_check)
+        auto = QAction("Check automatically", upd, checkable=True,
+                       checked=self.cfg.get("auto_update_check", True))
+        auto.triggered.connect(self.toggle_auto_update)
+        upd.addAction(auto)
+        upd.addSeparator()
+        ver = upd.addAction(f"Version {current_version()}")
+        ver.setEnabled(False)
+        m.addSeparator()
         m.addAction("Quit", self.close)
         m.exec(e.globalPos())
 
@@ -905,6 +1163,11 @@ class LyricsWindow(QWidget):
             self.toggle_on_top()
         elif k == Qt.Key.Key_R:
             self.refetch()
+        elif k == Qt.Key.Key_U:
+            if self.updates_waiting:
+                self.start_update()
+            else:
+                self.start_update_check()
         elif k == Qt.Key.Key_BracketRight:
             self.scale_window(1.1)
         elif k == Qt.Key.Key_BracketLeft:
@@ -922,7 +1185,23 @@ def main():
     ap = argparse.ArgumentParser(description="Floating kinetic-lyrics window for MPRIS players.")
     ap.add_argument("--player", help="only follow this player (see `playerctl -l`), e.g. spotify")
     ap.add_argument("--wayland", action="store_true", help="run natively on Wayland instead of XWayland")
+    ap.add_argument("--update", action="store_true", help="pull the latest version from GitHub and exit")
+    ap.add_argument("--version", action="store_true", help="print the installed version and exit")
     args = ap.parse_args()
+
+    if args.version:
+        print("lyrics-popup", current_version())
+        return
+    if args.update:
+        n, err = check_for_update()
+        if err:
+            sys.exit(err)
+        if n == 0:
+            print("Already up to date:", current_version())
+            return
+        ok, msg = apply_update()
+        print(msg)
+        sys.exit(0 if ok else 1)
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP)

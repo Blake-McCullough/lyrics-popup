@@ -15,6 +15,7 @@ the pace of the song.
 - **Synced lyrics** from [lrclib.net](https://lrclib.net). It's free and needs no account, and lyrics are cached locally
 - **Kinetic layouts.** Long or important words are big and heavy, and filler words are tiny. The biggest word in each line gets the song's colour
 - **Motion that matches the line.** Fast lines pop in, slow lines fade up in a serif font, and medium lines slide in
+- **Different angles.** A line can be flat, tilted as a whole, set in rows that zig-zag at different angles, or have its biggest word turned sideways up the edge. Calm lines tilt gently and energetic ones go harder
 - **Title card** before the first lyric, and breathing dots during instrumental breaks
 - **Frameless window.** You can resize it to any shape, from a thin bar to a tall panel, and the layout adapts. Position and size are remembered
 - **Falls back** to scrollable plain lyrics when no synced version exists
@@ -51,6 +52,7 @@ On other distros, install PyQt6 and playerctl with your package manager.
 | Lyrics are late / early | `+` / `-` (shifts by 0.25 s), `0` to reset |
 | Always on top | `T` |
 | Re-fetch lyrics | `R` |
+| Check for updates / install update | `U`, or right-click → Updates |
 | Menu (size presets, background opacity, …) | Right-click |
 | Quit | `Esc` or `Q` |
 
@@ -59,6 +61,8 @@ On other distros, install PyQt6 and playerctl with your package manager.
 ```
 lyrics-popup --player spotify   # only follow one player (see `playerctl -l`)
 lyrics-popup --wayland          # run natively on Wayland instead of XWayland
+lyrics-popup --update           # pull the latest version and exit
+lyrics-popup --version          # show the installed version
 ```
 
 By default it runs through XWayland, because that's where "always on top"
@@ -67,6 +71,22 @@ and window moving work reliably on KDE, GNOME and Hyprland.
 Settings are saved in `~/.config/lyrics-popup.json`. To use a fixed colour
 instead of a different one for each song, set `"accent": "#7dd3fc"` there.
 The lyrics cache lives in `~/.cache/lyrics-popup/`.
+
+## Updating
+
+The installer sets the app up as a git checkout in `~/.local/share/lyrics-popup`,
+so it can update itself straight from this repo:
+
+- It checks GitHub shortly after starting and then every 6 hours. When there's
+  something new, a bar appears at the bottom of the window. Click it, and the app
+  updates and restarts itself
+- You can also check manually with right-click → **Updates → Check for updates**,
+  or press `U`
+- From a terminal, run `lyrics-popup --update`, and `lyrics-popup --version` shows what you're on
+- Running `./install.sh` again also updates an existing install
+
+Updates use your normal git login, so they work for private repos too.
+You can turn the automatic check off in right-click → Updates.
 
 ## Uninstall
 
