@@ -15,8 +15,8 @@ Controls:
   edges / corners   drag to resize (grip in the bottom-right corner)
   Ctrl + scroll     bigger / smaller   (also [ and ] keys, or right-click > Size)
   right-click       menu (offset, opacity, always on top, quit)
-  + / -             lyrics are late / early -> nudge by 0.25s
-  0                 reset offset
+  + / -             lyrics late / early for this song (remembered), 0 resets
+  Ctrl + / -        same, for every song (e.g. Bluetooth headphone delay)
   T                 toggle always on top
   R                 re-fetch lyrics
   U                 check for updates / install the waiting update
@@ -55,6 +55,7 @@ CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / f"{APP}.json"
 USER_AGENT = "lyrics-popup/1.0 (personal desktop lyrics viewer)"
 POLL_SECONDS = 0.5         # how often we ask the player what's going on
+ANIM_LEAD = 0.15          # start animations a touch early so words are readable as they're sung
 UPDATE_CHECK_HOURS = 6     # how often to look for updates on GitHub
 REPO_DIR = Path(__file__).resolve().parent
 
@@ -107,7 +108,9 @@ def read_player(player=None):
     cmd += ["--player", player] if player else ["--all-players"]
     cmd += ["metadata", "--format", FORMAT]
     try:
+        t0 = time.monotonic()
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=2).stdout
+        stamp = (t0 + time.monotonic()) / 2   # when the position was (roughly) read
     except FileNotFoundError:
         return {"error": "playerctl is not installed.\nsudo pacman -S playerctl"}
     except subprocess.TimeoutExpired:
@@ -135,7 +138,7 @@ def read_player(player=None):
         "album": r["album"].strip(),
         "length": _seconds(r["mpris:length"]),
         "position": _seconds(r["position"]),
-        "stamp": time.monotonic(),
+        "stamp": stamp,
     }
 
 
@@ -160,10 +163,15 @@ def _clean_title(title):
     return t.strip() or title
 
 
-def _pick(results):
+def _pick(results, length=0):
+    """Prefer synced lyrics from the version whose length matches the song."""
     if not results:
         return None
-    return next((r for r in results if r.get("syncedLyrics")), results[0])
+    synced = [r for r in results if r.get("syncedLyrics")]
+    pool = synced or results
+    if length:
+        return min(pool, key=lambda r: abs((r.get("duration") or 0) - length))
+    return pool[0]
 
 
 def track_key(artist, title):
@@ -172,7 +180,7 @@ def track_key(artist, title):
 
 def fetch_lyrics(artist, title, album, length, use_cache=True):
     """Returns {"synced": str|None, "plain": str|None, "instrumental": bool} or None."""
-    cache_file = CACHE_DIR / f"{track_key(artist, title)}.json"
+    cache_file = CACHE_DIR / f"{track_key(artist, title)}-v2.json"
     if use_cache and cache_file.exists():
         try:
             return json.loads(cache_file.read_text())
@@ -191,10 +199,10 @@ def fetch_lyrics(artist, title, album, length, use_cache=True):
             params["duration"] = round(length)
         data = _http_json(f"{api}/get?{q(params)}")
         if not data:
-            data = _pick(_http_json(f"{api}/search?{q({'artist_name': artist, 'track_name': title})}"))
+            data = _pick(_http_json(f"{api}/search?{q({'artist_name': artist, 'track_name': title})}"), length)
     if not data:
         clean = _clean_title(title)
-        data = _pick(_http_json(f"{api}/search?{q({'q': f'{artist} {clean}'.strip()})}"))
+        data = _pick(_http_json(f"{api}/search?{q({'q': f'{artist} {clean}'.strip()})}"), length)
     if not data:
         return None
 
@@ -212,18 +220,41 @@ def fetch_lyrics(artist, title, album, length, use_cache=True):
 
 
 TIMESTAMP = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
+WORD_STAMP = re.compile(r"<(\d+):(\d+(?:[.:]\d+)?)>")
+
+
+def _secs(m, s):
+    return int(m) * 60 + float(s.replace(":", "."))
 
 
 def parse_lrc(text):
-    """'[01:23.45] line' -> sorted [(83.45, 'line'), ...]"""
+    """'[01:23.45] line' -> sorted [(83.45, 'line', word_times|None), ...]
+
+    Also understands enhanced LRC ('[00:12.00] <00:12.00> Can't <00:12.40> stop')
+    where every word has its own time.
+    """
     lines = []
     for raw in text.splitlines():
         stamps = TIMESTAMP.findall(raw)
         if not stamps:
             continue
-        lyric = TIMESTAMP.sub("", raw).strip()
+        body = TIMESTAMP.sub("", raw)
+        word_times = None
+        if WORD_STAMP.search(body):
+            parts = WORD_STAMP.split(body)   # [text, m, s, text, m, s, text, ...]
+            word_times, words = [], parts[0].split()
+            word_times += [None] * len(words)
+            for k in range(1, len(parts), 3):
+                t = _secs(parts[k], parts[k + 1])
+                chunk = parts[k + 2].split()
+                for j, _ in enumerate(chunk):
+                    word_times.append(t + j * 0.08)
+                words += chunk
+            lyric = " ".join(words)
+        else:
+            lyric = body.strip()
         for m, s in stamps:
-            lines.append((int(m) * 60 + float(s.replace(":", ".")), lyric))
+            lines.append((_secs(m, s), lyric, word_times))
     lines.sort(key=lambda x: x[0])
     return lines
 
@@ -355,7 +386,7 @@ def word_weight(word, i, n, rnd):
 class Line:
     """One lyric line, pre-planned: words, sizes, reveal times, motion style."""
 
-    def __init__(self, text, start, next_start, seed, intro=False):
+    def __init__(self, text, start, next_start, seed, intro=False, word_times=None):
         self.text = text
         self.start = start
         self.intro = intro
@@ -366,14 +397,19 @@ class Line:
         self.words = [(w, word_weight(w, i, n, rnd)) for i, w in enumerate(words)]
 
         dur = max(0.4, next_start - start)
-        # Words are revealed across most of the line, weighted by length
-        span = min(dur * 0.75, max(0.35, n * 0.42))
-        lens = [len(w) + 2 for w in words]
-        total = sum(lens)
-        acc, self.reveals = 0, []
-        for ln in lens:
-            self.reveals.append(start + span * acc / total)
-            acc += ln
+        if word_times and len(word_times) == n:
+            # Enhanced LRC: every word has its own timestamp
+            self.reveals = [start if t is None else t for t in word_times]
+        else:
+            # Spread the words over roughly how long it takes to sing them
+            # (~3.5 words/sec), never more than 60% of the gap to the next line
+            span = min(dur * 0.6, max(0.25, n * 0.28))
+            lens = [len(w) + 2 for w in words]
+            total = sum(lens)
+            acc, self.reveals = 0, []
+            for ln in lens:
+                self.reveals.append(start + span * acc / total)
+                acc += ln
         last = self.reveals[-1] if self.reveals else start
         self.end = min(next_start, last + GAP_SECONDS)
         self.exit_start = max(last + 0.25, self.end - EXIT_SECONDS)
@@ -669,11 +705,12 @@ class LyricsWindow(QWidget):
     def show_synced(self, parsed):
         self.show_message("")
         lines = []
-        for k, (t, text) in enumerate(parsed):
+        for k, (t, text, word_times) in enumerate(parsed):
             if not text.strip():
                 continue  # blank lines only mark where the previous line ends
             nxt = parsed[k + 1][0] if k + 1 < len(parsed) else t + 6
-            lines.append(Line(text, t, nxt, seed=int(self.track[:6], 16) + k * 7919))
+            lines.append(Line(text, t, nxt, seed=int(self.track[:6], 16) + k * 7919,
+                              word_times=word_times))
         self.lines = lines
         self.starts = [ln.start for ln in lines]
         first = self.starts[0] if lines else 0
@@ -696,6 +733,22 @@ class LyricsWindow(QWidget):
         if st and "error" in st:
             self.show_message(st["error"])
             return
+        prev = self.state
+        if (st and prev and "error" not in prev and st["status"] == "Playing"
+                and prev["status"] == "Playing" and st["title"] == prev["title"]):
+            predicted = prev["position"] + (st["stamp"] - prev["stamp"])
+            drift = st["position"] - predicted
+            stale = abs(st["position"] - prev.get("reported", -1)) < 1e-3
+            if stale or abs(drift) < 0.2:
+                # Keep our own smooth clock. Small differences are just polling noise,
+                # and some players (e.g. Spotify) report a position that doesn't move.
+                # A real seek is a big jump and still gets picked up.
+                st = dict(st, position=prev["position"], stamp=prev["stamp"],
+                          reported=st["position"])
+            else:
+                st = dict(st, reported=st["position"])
+        elif st:
+            st = dict(st, reported=st["position"])
         self.state = st
         if not st:
             if self.track is not None:
@@ -749,7 +802,13 @@ class LyricsWindow(QWidget):
         pos = st["position"]
         if st["status"] == "Playing":
             pos += time.monotonic() - st["stamp"]
-        return pos + self.cfg["offset"]
+        return pos + ANIM_LEAD + self.total_offset()
+
+    def song_offset(self):
+        return self.cfg.setdefault("song_offsets", {}).get(self.track or "", 0.0)
+
+    def total_offset(self):
+        return self.cfg["offset"] + self.song_offset()
 
     # ---------- drawing ----------
     def paintEvent(self, _):
@@ -925,10 +984,10 @@ class LyricsWindow(QWidget):
         fm2 = QFontMetricsF(p.font())
         p.drawText(QPointF(x, 30), fm2.elidedText(st["artist"], Qt.TextElideMode.ElideRight,
                                                    max(0, self.width() - x - 20)))
-        if abs(self.cfg["offset"]) > 1e-6:
+        if abs(self.total_offset()) > 1e-6:
             p.setFont(self.fonts.get(sans, 11, QFont.Weight.Normal))
             p.setPen(QColor(255, 255, 255, 110))
-            p.drawText(QPointF(22, self.height() - 14), f"offset {self.cfg['offset']:+.2f}s")
+            p.drawText(QPointF(22, self.height() - 14), f"timing {self.total_offset():+.2f}s")
         p.setOpacity(1)
 
     def _draw_line(self, p, line, pos, box):
@@ -1012,7 +1071,24 @@ class LyricsWindow(QWidget):
         self.show()
 
     def nudge(self, delta):
+        """Shift timing for this song (remembered next time it plays)."""
+        offs = self.cfg.setdefault("song_offsets", {})
+        if not self.track:
+            return
+        if delta is None:
+            offs.pop(self.track, None)
+        else:
+            offs[self.track] = round(offs.get(self.track, 0.0) + delta, 2)
+            if abs(offs[self.track]) < 1e-6:
+                offs.pop(self.track)
+        save_config(self.cfg)
+        self.show_toast(f"This song: {self.song_offset():+.2f}s", 1.5)
+
+    def nudge_all(self, delta):
+        """Shift timing for every song (e.g. Bluetooth headphone delay)."""
         self.cfg["offset"] = 0.0 if delta is None else round(self.cfg["offset"] + delta, 2)
+        save_config(self.cfg)
+        self.show_toast(f"All songs: {self.cfg['offset']:+.2f}s", 1.5)
 
     def set_alpha(self, a):
         self.cfg["bg_alpha"] = a
@@ -1113,9 +1189,14 @@ class LyricsWindow(QWidget):
         on_top.triggered.connect(self.toggle_on_top)
         m.addAction(on_top)
         m.addSeparator()
-        m.addAction("Lyrics are late  (+0.25s)", lambda: self.nudge(0.25))
-        m.addAction("Lyrics are early (−0.25s)", lambda: self.nudge(-0.25))
-        m.addAction("Reset offset", lambda: self.nudge(None))
+        sync = m.addMenu("Timing")
+        sync.addAction("Lyrics are late (this song)   +", lambda: self.nudge(0.25))
+        sync.addAction("Lyrics are early (this song)  −", lambda: self.nudge(-0.25))
+        sync.addAction("Reset this song   0", lambda: self.nudge(None))
+        sync.addSeparator()
+        sync.addAction("Lyrics are late (all songs)   Ctrl +", lambda: self.nudge_all(0.25))
+        sync.addAction("Lyrics are early (all songs)  Ctrl −", lambda: self.nudge_all(-0.25))
+        sync.addAction("Reset all songs", lambda: self.nudge_all(None))
         m.addAction("Re-fetch lyrics", self.refetch)
         size = m.addMenu("Size")
         size.addAction("Bigger   (Ctrl+scroll up)", lambda: self.scale_window(1.15))
@@ -1153,10 +1234,10 @@ class LyricsWindow(QWidget):
         k = e.key()
         if k in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
             self.close()
-        elif k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
-            self.nudge(0.25)
-        elif k in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
-            self.nudge(-0.25)
+        elif k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal, Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+            ctrl = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            delta = 0.25 if k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal) else -0.25
+            (self.nudge_all if ctrl else self.nudge)(delta)
         elif k == Qt.Key.Key_0:
             self.nudge(None)
         elif k == Qt.Key.Key_T:

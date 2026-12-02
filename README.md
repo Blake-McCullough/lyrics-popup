@@ -12,7 +12,7 @@ the pace of the song.
 ## Features
 
 - **Works with any player** that supports MPRIS: Spotify, YouTube or YouTube Music in a browser, Elisa, Strawberry, VLC, Rhythmbox, mpv (with `mpv-mpris`), and more
-- **Synced lyrics** from [lrclib.net](https://lrclib.net). It's free and needs no account, and lyrics are cached locally
+- **Synced lyrics** from [lrclib.net](https://lrclib.net). It's free and needs no account, and lyrics are cached locally. It picks the version whose length matches your song, and uses word-by-word timing when available
 - **Kinetic layouts.** Long or important words are big and heavy, and filler words are tiny. The biggest word in each line gets the song's colour
 - **Motion that matches the line.** Fast lines pop in, slow lines fade up in a serif font, and medium lines slide in
 - **Different angles.** A line can be flat, tilted as a whole, set in rows that zig-zag at different angles, or have its biggest word turned sideways up the edge. Calm lines tilt gently and energetic ones go harder
@@ -49,7 +49,8 @@ On other distros, install PyQt6 and playerctl with your package manager.
 | Move | Drag anywhere |
 | Resize | Drag any edge or corner, or the grip in the bottom-right |
 | Bigger / smaller | `Ctrl` + scroll, or `[` / `]` |
-| Lyrics are late / early | `+` / `-` (shifts by 0.25 s), `0` to reset |
+| Lyrics late / early for this song | `+` / `-` (0.25 s steps, remembered per song), `0` to reset |
+| Lyrics late / early for every song | `Ctrl` + `+` / `-` (handy for Bluetooth headphone delay) |
 | Always on top | `T` |
 | Re-fetch lyrics | `R` |
 | Check for updates / install update | `U`, or right-click → Updates |
