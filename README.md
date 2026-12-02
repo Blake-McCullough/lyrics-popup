@@ -18,6 +18,7 @@ the pace of the song.
 - **Different angles.** A line can be flat, tilted as a whole, set in rows that zig-zag at different angles, or have its biggest word turned sideways up the edge. Calm lines tilt gently and energetic ones go harder
 - **Title card** before the first lyric, and breathing dots during instrumental breaks
 - **Frameless window.** You can resize it to any shape, from a thin bar to a tall panel, and the layout adapts. Position and size are remembered
+- **Media controls** (optional): previous, play/pause and next buttons at the bottom. By default they show when you hover over the window, and right-click → Media controls switches them to always showing or hidden
 - **Falls back** to scrollable plain lyrics when no synced version exists
 
 ![Bar layout](docs/bar.png)
@@ -53,6 +54,7 @@ On other distros, install PyQt6 and playerctl with your package manager.
 | Lyrics late / early for every song | `Ctrl` + `+` / `-` (handy for Bluetooth headphone delay) |
 | Always on top | `T` |
 | Re-fetch lyrics | `R` |
+| Play-pause / previous / next | Buttons at the bottom middle, or `Space` / `←` / `→` |
 | Word by word / whole line at once | `W`, or right-click → Timing |
 | Check for updates / install update | `U`, or right-click → Updates |
 | Menu (size presets, background opacity, …) | Right-click |

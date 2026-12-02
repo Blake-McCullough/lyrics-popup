@@ -19,6 +19,7 @@ Controls:
   Ctrl + / -        same, for every song (e.g. Bluetooth headphone delay)
   T                 toggle always on top
   R                 re-fetch lyrics
+  Space / ← / →     play-pause / previous / next
   W                 word by word / whole line at once
   U                 check for updates / install the waiting update
   Esc / Q           quit
@@ -46,7 +47,7 @@ if "--wayland" not in sys.argv:
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb;wayland")
 
 from PyQt6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import (QAction, QColor, QFont, QFontDatabase, QFontMetricsF,
+from PyQt6.QtGui import (QAction, QColor, QCursor, QFont, QFontDatabase, QFontMetricsF,
                          QPainter, QPainterPath, QPen, QRadialGradient)
 from PyQt6.QtWidgets import (QApplication, QLabel, QMenu,
                              QScrollArea, QVBoxLayout, QWidget)
@@ -64,6 +65,7 @@ DEFAULT_CONFIG = {
     "x": None, "y": None, "w": 640, "h": 400,
     "on_top": True, "bg_alpha": 215, "offset": 0.0,
     "auto_update_check": True,
+    "controls": "hover",   # media buttons: "hover", "always" or "off"
     "accent": "auto",   # or a colour like "#7dd3fc"
 }
 
@@ -665,6 +667,8 @@ class LyricsWindow(QWidget):
         self.setMouseTracking(True)
         self._drag = None        # manual resize fallback: (edges, start global pos, start geometry)
         self._hover_grip = False
+        self._ctrl_alpha = 0.0       # media buttons fade
+        self.ctrl_buttons = {}       # name -> (centre QPointF, radius)
 
         # updates
         self.updates_waiting = 0
@@ -845,11 +849,13 @@ class LyricsWindow(QWidget):
         line = self._line_at(pos)
         self._draw_header(p, faded=line is not None and line.intro)
         self._draw_grip(p)
+        self._draw_controls(p)
         self._draw_update_bar(p)
 
         if self.plain.isVisible():
             return
-        box = QRectF(30, 50, max(10, self.width() - 60), max(10, self.height() - 92))
+        reserve = 40 if self.cfg.get("controls") == "always" and self.state else 0
+        box = QRectF(30, 50, max(10, self.width() - 60), max(10, self.height() - 92 - reserve))
         if line is not None:
             self._draw_line(p, line, pos, box)
             if line.intro and self.state:
@@ -871,6 +877,95 @@ class LyricsWindow(QWidget):
         ln = self.lines[k]
         return ln if pos < ln.end else None
 
+    # ---------- media controls ----------
+    def _mouse_inside(self):
+        return self.underMouse() or self.rect().contains(self.mapFromGlobal(QCursor.pos()))
+
+    def _draw_controls(self, p):
+        mode = self.cfg.get("controls", "hover")
+        show = self.state is not None and (mode == "always" or (mode == "hover" and self._mouse_inside()))
+        self._ctrl_alpha += ((1.0 if show else 0.0) - self._ctrl_alpha) * 0.18
+        if self._ctrl_alpha < 0.03:
+            self.ctrl_buttons = {}
+            return
+        a = self._ctrl_alpha
+        cx, cy = self.width() / 2, self.height() - 28
+        self.ctrl_buttons = {
+            "previous": (QPointF(cx - 44, cy), 14),
+            "play-pause": (QPointF(cx, cy), 18),
+            "next": (QPointF(cx + 44, cy), 14),
+        }
+        p.save()
+        p.setOpacity(a)
+        # soft pill behind the buttons
+        pill = QPainterPath()
+        pill.addRoundedRect(QRectF(cx - 74, cy - 22, 148, 44), 22, 22)
+        p.fillPath(pill, QColor(0, 0, 0, 110))
+        mouse = QPointF(self.mapFromGlobal(QCursor.pos()))
+        playing = self.state and self.state["status"] == "Playing"
+        for name, (c, r) in self.ctrl_buttons.items():
+            hover = (mouse - c).manhattanLength() < r * 1.4
+            p.setPen(Qt.PenStyle.NoPen)
+            if name == "play-pause":
+                p.setBrush(QColor(255, 255, 255, 235 if hover else 210))
+                p.drawEllipse(c, r, r)
+                ink = QColor(12, 12, 16)
+            else:
+                if hover:
+                    p.setBrush(QColor(255, 255, 255, 40))
+                    p.drawEllipse(c, r, r)
+                ink = QColor(255, 255, 255, 240 if hover else 190)
+            p.setBrush(ink)
+            self._draw_icon(p, name, c, playing)
+        p.restore()
+
+    @staticmethod
+    def _draw_icon(p, name, c, playing):
+        x, y = c.x(), c.y()
+        path = QPainterPath()
+        if name == "play-pause" and playing:            # pause bars
+            path.addRoundedRect(QRectF(x - 6, y - 7, 4.2, 14), 1.2, 1.2)
+            path.addRoundedRect(QRectF(x + 1.8, y - 7, 4.2, 14), 1.2, 1.2)
+        elif name == "play-pause":                      # play triangle
+            path.moveTo(x - 4.5, y - 8)
+            path.lineTo(x + 8, y)
+            path.lineTo(x - 4.5, y + 8)
+            path.closeSubpath()
+        else:                                           # skip: bar + triangle
+            d = 1 if name == "next" else -1
+            path.moveTo(x - 5 * d, y - 6.5)
+            path.lineTo(x + 4 * d, y)
+            path.lineTo(x - 5 * d, y + 6.5)
+            path.closeSubpath()
+            bx = x + 4 * d if d > 0 else x + 4 * d - 2.4
+            path.addRect(QRectF(bx, y - 6.5, 2.4, 13))
+        p.drawPath(path)
+
+    def media(self, cmd):
+        """Send previous / play-pause / next to the player we're following."""
+        st = self.state
+        args = ["playerctl"]
+        if st:
+            args += ["--player", st["player"]]
+        elif self.player:
+            args += ["--player", self.player]
+        args.append(cmd)
+        try:
+            subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            self.show_toast("playerctl is not installed")
+            return
+        if cmd == "play-pause" and st:
+            # flip the icon (and freeze/unfreeze the lyrics) right away
+            now = time.monotonic()
+            pos = st["position"] + (now - st["stamp"] if st["status"] == "Playing" else 0)
+            new = "Paused" if st["status"] == "Playing" else "Playing"
+            self.state = dict(st, status=new, position=pos, stamp=now, reported=-1)
+
+    def set_controls(self, mode):
+        self.cfg["controls"] = mode
+        save_config(self.cfg)
+
     def _draw_update_bar(self, p):
         """Bottom pill: 'update available' (clickable) or a short status toast."""
         self.banner_rect = None
@@ -890,7 +985,8 @@ class LyricsWindow(QWidget):
         fm = QFontMetricsF(f)
         text = fm.elidedText(text, Qt.TextElideMode.ElideRight, self.width() - 80)
         w, h = fm.horizontalAdvance(text) + 28, 26
-        r = QRectF((self.width() - w) / 2, self.height() - h - 10, w, h)
+        lift = 52 if self._ctrl_alpha > 0.05 else 0   # sit above the media buttons
+        r = QRectF((self.width() - w) / 2, self.height() - h - 10 - lift, w, h)
         bg = QColor(self.accent) if clickable else QColor(255, 255, 255, 40)
         if clickable:
             bg.setAlpha(230)
@@ -1150,6 +1246,10 @@ class LyricsWindow(QWidget):
     def mousePressEvent(self, e):
         if e.button() != Qt.MouseButton.LeftButton:
             return
+        for name, (c, r) in self.ctrl_buttons.items():
+            if (e.position() - c).manhattanLength() < r * 1.4:
+                self.media(name)
+                return
         if self.banner_rect and self.banner_rect.contains(e.position()):
             self.start_update()
             return
@@ -1207,6 +1307,11 @@ class LyricsWindow(QWidget):
         on_top.triggered.connect(self.toggle_on_top)
         m.addAction(on_top)
         m.addSeparator()
+        ctl = m.addMenu("Media controls")
+        for label, mode in (("Show on hover", "hover"), ("Always show", "always"), ("Hide", "off")):
+            act = QAction(label, ctl, checkable=True, checked=self.cfg.get("controls", "hover") == mode)
+            act.triggered.connect(lambda _, mode=mode: self.set_controls(mode))
+            ctl.addAction(act)
         sync = m.addMenu("Timing")
         sync.addAction("Lyrics are late (this song)   +", lambda: self.nudge(0.25))
         sync.addAction("Lyrics are early (this song)  −", lambda: self.nudge(-0.25))
@@ -1266,6 +1371,12 @@ class LyricsWindow(QWidget):
             self.toggle_on_top()
         elif k == Qt.Key.Key_R:
             self.refetch()
+        elif k == Qt.Key.Key_Space:
+            self.media("play-pause")
+        elif k == Qt.Key.Key_Left:
+            self.media("previous")
+        elif k == Qt.Key.Key_Right:
+            self.media("next")
         elif k == Qt.Key.Key_W:
             self.toggle_whole_lines()
         elif k == Qt.Key.Key_U:
