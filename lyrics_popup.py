@@ -26,6 +26,7 @@ Controls:
   Esc / Q           quit
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -198,17 +199,20 @@ def fetch_lyrics(artist, title, album, length, use_cache=True, use_netease=True)
             pass
 
     result, ne, data, lrclib_error = None, None, None, None
-    if use_netease:
+    # Ask both sources at the same time; NetEase only gets a few seconds
+    ne_job = _POOL.submit(_netease_safe, artist, title, length) if use_netease else None
+    lr_job = _POOL.submit(_fetch_lrclib, artist, title, album, length)
+    if ne_job:
         try:
-            ne = fetch_netease(artist, title, length)
-        except Exception:
-            ne = None  # unofficial API: if it breaks, just fall back to lrclib
+            ne = ne_job.result(timeout=NE_MAX_WAIT)
+        except concurrent.futures.TimeoutError:
+            ne = None
         if ne and ne.get("yrc"):
             result = {"yrc": ne["yrc"], "synced": ne.get("lrc"), "plain": None,
                       "instrumental": False, "source": "NetEase (word timing)"}
     if not result:
         try:
-            data = _fetch_lrclib(artist, title, album, length)
+            data = lr_job.result()
         except Exception as e:
             data, lrclib_error = None, e
         if data and (data.get("syncedLyrics") or data.get("instrumental")):
@@ -295,13 +299,34 @@ NE_HEADERS = {
     "Referer": "https://music.163.com/",
 }
 NE_INSTRUMENTAL = ("纯音乐", "此歌曲为没有填词的纯音乐")
+NE_TIMEOUT = 3.5          # seconds per NetEase request
+NE_MAX_WAIT = 6.0         # never hold up the lyrics longer than this for NetEase
+NE_PAUSE = 30 * 60        # if NetEase can't be reached, stop asking for 30 minutes
+_ne_paused_until = 0.0
+_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+
+def _netease_safe(artist, title, length):
+    try:
+        return fetch_netease(artist, title, length)
+    except Exception:
+        return None  # unofficial API: if it breaks, lrclib is used instead
 
 
 def _ne_request(url, form=None):
+    global _ne_paused_until
+    if time.monotonic() < _ne_paused_until:
+        raise OSError("NetEase paused after a failed connection")
     body = urllib.parse.urlencode(form).encode() if form else None
     req = urllib.request.Request(url, data=body, headers=NE_HEADERS)
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=NE_TIMEOUT) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError:
+        raise                                   # server answered: it's reachable
+    except OSError:                             # timeout / blocked / no route
+        _ne_paused_until = time.monotonic() + NE_PAUSE
+        raise
 
 
 def _norm(text):
@@ -863,6 +888,8 @@ class LyricsWindow(QWidget):
         self.lines = []          # [Line] (only lines with text)
         self._parsed = None
         self.lyrics_source = ""
+        self.card = None
+        self.card_t0 = 0.0
         self.starts = []
         self.intro = None
         self.message = "Waiting for music…"
@@ -982,6 +1009,23 @@ class LyricsWindow(QWidget):
     def show_message(self, text):
         self.lines, self.starts, self.message = [], [], text
         self.plain_text = []
+        self.intro = None        # never leave the previous song's title card up
+        self.card = None
+
+    def show_card(self, note):
+        """Big animated title + artist for the current song, with a small note
+        underneath ("Looking for lyrics…", "No lyrics found", ...)."""
+        st = self.state
+        keep = self.card if (self.card and st and self.card.text == st["title"]) else None
+        self.show_message(note)
+        if not st or not st["title"]:
+            return
+        if keep:
+            self.card = keep             # same song: don't restart the animation
+            return
+        card = Line(st["title"], 0.0, 1e6, seed=int(self.track[:6], 16) if self.track else 1, intro=True)
+        card.end = card.exit_start = float("inf")
+        self.card, self.card_t0 = card, time.monotonic()
 
     def show_plain(self, text):
         self.show_message("")
@@ -1048,7 +1092,7 @@ class LyricsWindow(QWidget):
         if key != self.track:
             self.track = key
             self.set_track_colors()
-            self.show_message("Looking for lyrics…")
+            self.show_card("Looking for lyrics…")
             self.load_lyrics()
 
     def load_lyrics(self, use_cache=True):
@@ -1079,17 +1123,17 @@ class LyricsWindow(QWidget):
         if parsed and not any(text for _, text, _ in parsed):
             parsed = None
         if err:
-            self.show_message("Couldn't reach the lyrics sites\nPress R to retry")
+            self.show_card("Couldn't reach the lyrics sites · press R to retry")
         elif not res:
-            self.show_message("No lyrics found")
+            self.show_card("No lyrics found")
         elif res.get("instrumental"):
-            self.show_message("♪ Instrumental ♪")
+            self.show_card("♪ Instrumental")
         elif parsed:
             self.show_synced(parsed)
         elif res.get("plain"):
             self.show_plain(res["plain"])
         else:
-            self.show_message("No lyrics found")
+            self.show_card("No lyrics found")
 
     def current_position(self):
         if self.fixed_pos is not None:
@@ -1134,7 +1178,7 @@ class LyricsWindow(QWidget):
 
         pos = self.current_position()
         line = self._line_at(pos)
-        self._draw_header(p, faded=line is not None and line.intro)
+        self._draw_header(p, faded=(line is not None and line.intro) or self.card is not None)
         self._draw_grip(p)
         self._draw_controls(p)
         self._draw_update_bar(p)
@@ -1143,6 +1187,11 @@ class LyricsWindow(QWidget):
         box = QRectF(30, 50, max(10, self.width() - 60), max(10, self.height() - 92 - reserve))
         if self.plain_text:
             self._draw_plain(p, box)
+            return
+        if self.card is not None:
+            card_box = box.adjusted(0, 0, 0, -70)
+            self._draw_line(p, self.card, time.monotonic() - self.card_t0, card_box)
+            self._draw_card_info(p, card_box)
             return
         if line is not None:
             self._draw_line(p, line, pos, box)
@@ -1434,6 +1483,22 @@ class LyricsWindow(QWidget):
             p.drawText(QPointF(-w["w"] / 2, (w["asc"] - w["desc"]) / 2), w["text"])
             p.restore()
 
+    def _draw_card_info(self, p, box):
+        e = ease_out(clamp((time.monotonic() - self.card_t0 - 0.4) / 0.8))
+        sans = self.fonts.family("sans")
+        p.save()
+        p.setOpacity(e)
+        p.setFont(self.fonts.get(sans, 16, QFont.Weight.Normal))
+        p.setPen(self.accent)
+        p.drawText(QRectF(box.x(), box.bottom() + 4, box.width(), 24),
+                   Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, self.state["artist"] if self.state else "")
+        if self.message:
+            p.setFont(self.fonts.get(sans, 12, QFont.Weight.Normal))
+            p.setPen(QColor(255, 255, 255, 130))
+            p.drawText(QRectF(box.x(), box.bottom() + 28, box.width(), 20),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, self.message)
+        p.restore()
+
     def _draw_intro_artist(self, p, line, pos, box):
         e = ease_out(clamp((pos - 0.6) / 0.8)) * (1 - clamp((pos - line.exit_start) / EXIT_SECONDS))
         p.setOpacity(e)
@@ -1661,7 +1726,7 @@ class LyricsWindow(QWidget):
         m.exec(e.globalPos())
 
     def refetch(self):
-        self.show_message("Looking for lyrics…")
+        self.show_card("Looking for lyrics…")
         self.load_lyrics(use_cache=False)
 
     def keyPressEvent(self, e):
