@@ -1042,7 +1042,8 @@ def word_weight(word, i, n, rnd):
 class Line:
     """One lyric line, pre-planned: words, sizes, reveal times, motion style."""
 
-    def __init__(self, text, start, next_start, seed, intro=False, word_times=None, whole=False):
+    def __init__(self, text, start, next_start, seed, intro=False, word_times=None, whole=False,
+                 end_marked=False):
         self.text = text
         self.start = start
         self.intro = intro
@@ -1075,8 +1076,8 @@ class Line:
                 self.reveals.append(start + span * acc / total)
                 acc += ln
         last = self.reveals[-1] if self.reveals else start
-        if self.exact or intro or whole:
-            # word-timed lyrics mark the end of the singing themselves
+        if self.exact or intro or whole or end_marked:
+            # the lyrics say when the singing ends (word timing, or an empty line after it)
             self.end = min(next_start, last + GAP_SECONDS)
         else:
             # guess when the last word finishes, then hide shortly after
@@ -1484,8 +1485,10 @@ class LyricsWindow(QWidget):
             if not text.strip():
                 continue  # blank lines only mark where the previous line ends
             nxt = parsed[k + 1][0] if k + 1 < len(parsed) else t + 6
+            marked = k + 1 < len(parsed) and not parsed[k + 1][1].strip()   # empty line = singing stopped
             lines.append(Line(text, t, nxt, seed=int(self.track[:6], 16) + k * 7919,
-                              word_times=word_times, whole=self.cfg.get("whole_lines", False)))
+                              word_times=word_times, whole=self.cfg.get("whole_lines", False),
+                              end_marked=marked))
         self.lines = lines
         self.starts = [ln.start for ln in lines]
         first = self.starts[0] if lines else 0
