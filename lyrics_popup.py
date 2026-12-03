@@ -302,6 +302,9 @@ NE_INSTRUMENTAL = ("纯音乐", "此歌曲为没有填词的纯音乐")
 NE_TIMEOUT = 3.5          # seconds per NetEase request
 NE_MAX_WAIT = 6.0         # never hold up the lyrics longer than this for NetEase
 NE_PAUSE = 30 * 60        # if NetEase can't be reached, stop asking for 30 minutes
+NE_HIDDEN_PAUSE = 12 * 3600  # if NetEase hides its search results from us, check again in 12 hours
+NE_SEARCH_URLS = ("https://music.163.com/api/search/get/web",
+                  "https://music.163.com/api/cloudsearch/pc")
 _ne_paused_until = 0.0
 _POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 
@@ -335,17 +338,40 @@ def _norm(text):
     return " ".join(text.split())
 
 
-def _ne_songs(query):
-    for url in ("https://music.163.com/api/search/get/web",
-                "https://music.163.com/api/cloudsearch/pc"):
+def _ne_read_songs(res):
+    """Return (songs, problem). Outside China NetEase often sends the search
+    results scrambled (a string instead of a list): we treat that as 'hidden'."""
+    if not isinstance(res, dict):
+        return None, "unexpected reply"
+    result = res.get("result")
+    if res.get("abroad") or isinstance(result, str):
+        return None, "hidden"
+    if not isinstance(result, dict):
+        return None, f"no results (code {res.get('code')})"
+    return result.get("songs") or [], ""
+
+
+def _ne_search(query):
+    """Try each search address. Returns (songs, [(url, problem), ...])."""
+    global _ne_paused_until
+    report = []
+    for url in NE_SEARCH_URLS:
         try:
             res = _ne_request(url, {"s": query, "type": 1, "limit": 15, "offset": 0})
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            report.append((url, f"failed: {getattr(e, 'reason', e)}"))
             continue
-        songs = ((res or {}).get("result") or {}).get("songs") or []
+        songs, problem = _ne_read_songs(res)
+        report.append((url, problem or f"{len(songs)} result(s)"))
         if songs:
-            return songs
-    return []
+            return songs, report
+    if report and all(p == "hidden" for _, p in report):
+        _ne_paused_until = time.monotonic() + NE_HIDDEN_PAUSE   # don't waste time on every song
+    return [], report
+
+
+def _ne_songs(query):
+    return _ne_search(query)[0]
 
 
 def _ne_best_match(songs, artist, title, length):
@@ -384,25 +410,25 @@ def check_song(artist, title, length=0):
     # --- NetEase
     ne_word, ne_line = False, False
     t0 = time.monotonic()
-    try:
-        songs = []
-        query = f"{_clean_title(title)} {artist}".strip()
-        for url in ("https://music.163.com/api/search/get/web",
-                    "https://music.163.com/api/cloudsearch/pc"):
-            res = _ne_request(url, {"s": query, "type": 1, "limit": 15, "offset": 0})
-            songs = ((res or {}).get("result") or {}).get("songs") or []
-            if songs:
-                break
-        print(f"NetEase:  reachable ✓  ({time.monotonic() - t0:.1f}s)")
-    except urllib.error.HTTPError as e:
-        print(f"NetEase:  answered with an error (HTTP {e.code}). It may be blocking requests.")
-        songs = None
-    except OSError as e:
-        reason = getattr(e, "reason", e)
-        print(f"NetEase:  NOT reachable ✗  ({reason})")
+    query = f"{_clean_title(title)} {artist}".strip()
+    songs, report = _ne_search(query)
+    answered = [p for _, p in report if not p.startswith("failed")]
+    if not answered:
+        print(f"NetEase:  NOT reachable ✗  ({report[-1][1] if report else 'no reply'})")
         print("          It's probably blocked or very slow from your connection, so the app")
-        print("          will skip it. Untick right-click > Timing > Use NetEase word timing.")
+        print("          skips it. You can untick right-click > Timing > Use NetEase word timing.")
         songs = None
+    else:
+        print(f"NetEase:  reachable ✓  ({time.monotonic() - t0:.1f}s)")
+        for url, problem in report:
+            name = url.rsplit("/api/", 1)[1]
+            print(f"          search /{name}: " + ("results hidden ✗" if problem == "hidden" else problem))
+        if not songs and all(p == "hidden" for p in answered):
+            print("          NetEase hides its search results from your location (it does this")
+            print("          outside China), so word-by-word timing from NetEase isn't available")
+            print("          to you. The app notices this and skips NetEase for 12 hours at a time.")
+            print("          You can untick right-click > Timing > Use NetEase word timing.")
+            songs = None
     if songs is not None:
         print(f"          search found {len(songs)} result(s)")
         song = _ne_best_match(songs, artist, title, length)
