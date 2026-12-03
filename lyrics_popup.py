@@ -70,7 +70,8 @@ DEFAULT_CONFIG = {
     "auto_update_check": True,
     "netease": True,       # try NetEase word-by-word lyrics first
     "show_source": True,   # small "NetEase · word timing" label in the corner
-    "word_delay": 0.2,     # seconds to delay exact word timing (sound takes a moment to reach you)
+    "auto_latency": True,  # measure how long sound takes to reach you (PipeWire/PulseAudio)
+    "word_adjust": 0.1,    # extra delay for word-by-word lyrics, on top of the measured delay
     "controls": "hover",   # media buttons: "hover", "always" or "off"
     "accent": "auto",   # or a colour like "#7dd3fc"
 }
@@ -82,9 +83,15 @@ DEFAULT_CONFIG = {
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     try:
-        cfg.update(json.loads(CONFIG_FILE.read_text()))
+        saved = json.loads(CONFIG_FILE.read_text())
     except (OSError, ValueError):
-        pass
+        saved = {}
+    # older versions had one fixed "word_delay" (0.2 by default) instead of
+    # measured delay + adjustment: carry any fine-tuning over
+    if "word_delay" in saved and "word_adjust" not in saved:
+        saved["word_adjust"] = round(saved.pop("word_delay") - 0.1, 2)
+    saved.pop("word_delay", None)
+    cfg.update(saved)
     return cfg
 
 
@@ -557,6 +564,9 @@ def check_song(artist, title, length=0):
     global _ne_paused_until
     _ne_paused_until = 0.0        # always really try NetEase here
     print(f"Song:     {artist} - {title}" + (f"  ({_fmt_time(length)})" if length else ""))
+    sec, desc = detect_audio_latency()
+    print(f"Output:   {desc}: " + (f"sound reaches you ~{sec:.2f}s after the player says"
+                                    if sec is not None else "delay unknown"))
     print()
 
     # --- NetEase
@@ -757,6 +767,102 @@ def parse_lrc(text):
             lines.append((_secs(m, s), lyric, word_times))
     lines.sort(key=lambda x: x[0])
     return lines
+
+
+# --------------------------------------------------------------------------
+# Audio output delay
+# --------------------------------------------------------------------------
+BT_EXTRA = 0.15        # Bluetooth headsets buffer audio that the system can't always see
+LATENCY_CHECK_SECONDS = 5
+
+
+def _pactl(*args):
+    return subprocess.run(["pactl", *args], capture_output=True, text=True, timeout=3).stdout
+
+
+def _parse_sinks_text(text):
+    """Parse `pactl list sinks` (text output) into dicts like the JSON output."""
+    sinks, cur, in_props = [], None, False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if raw.startswith("Sink #"):
+            cur = {"name": "", "description": "", "state": "", "latency": {}, "properties": {}}
+            sinks.append(cur)
+            in_props = False
+            continue
+        if cur is None or not line:
+            continue
+        if line.startswith("Properties:"):
+            in_props = True
+            continue
+        if in_props and " = " in line:
+            k, v = line.split(" = ", 1)
+            cur["properties"][k.strip()] = v.strip().strip('"')
+            continue
+        if raw.startswith("\t") and not raw.startswith("\t\t"):
+            in_props = False
+        if line.startswith("Name:"):
+            cur["name"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Description:"):
+            cur["description"] = line.split(":", 1)[1].strip()
+        elif line.startswith("State:"):
+            cur["state"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Latency:"):
+            m = re.match(r"Latency:\s*(\d+)\s*usec(?:,\s*configured\s*(\d+)\s*usec)?", line)
+            if m:
+                cur["latency"] = {"actual": int(m.group(1)), "configured": int(m.group(2) or 0)}
+    return sinks
+
+
+def _list_sinks():
+    try:
+        out = _pactl("-f", "json", "list", "sinks")
+        sinks = json.loads(out)
+        if isinstance(sinks, list):
+            return sinks
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    try:
+        return _parse_sinks_text(_pactl("list", "sinks"))
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def pick_output(sinks, default_name):
+    """The device you're hearing: the default output, else one that's playing."""
+    for sk in sinks:
+        if sk.get("name") == default_name:
+            return sk
+    running = [sk for sk in sinks if str(sk.get("state", "")).upper() == "RUNNING"]
+    return (running or sinks or [None])[0]
+
+
+def output_delay(sink):
+    """Seconds between the player and your ears for this output, and a description."""
+    if not sink:
+        return None, "no audio output found"
+    props = sink.get("properties") or {}
+    lat = sink.get("latency") or {}
+    reported = max(lat.get("actual") or 0, lat.get("configured") or 0) / 1e6
+    name = sink.get("name", "")
+    desc = sink.get("description") or props.get("device.description") or name
+    bluetooth = name.startswith("bluez") or props.get("device.api") == "bluez5" or props.get("device.bus") == "bluetooth"
+    delay = reported
+    if bluetooth:
+        delay = max(delay, 0.0) + (BT_EXTRA if reported < 0.1 else 0.0)
+        desc = f"{desc} (Bluetooth)"
+    return round(clamp(delay, 0.0, 0.8), 3), desc
+
+
+def detect_audio_latency():
+    """(seconds, description) for the current output; (None, reason) if unknown."""
+    try:
+        default = _pactl("get-default-sink").strip()
+    except FileNotFoundError:
+        return None, "pactl not found (install libpulse)"
+    except (OSError, subprocess.TimeoutExpired):
+        default = ""
+    return output_delay(pick_output(_list_sinks(), default))
 
 
 # --------------------------------------------------------------------------
@@ -1159,6 +1265,8 @@ class LyricsWindow(QWidget):
         self.lines = []          # [Line] (only lines with text)
         self._parsed = None
         self.word_timed = False
+        self.audio_latency = 0.0     # seconds until the sound actually reaches you
+        self.audio_output = "measuring…"
         self.lyrics_source = ""
         self.card = None
         self.card_t0 = 0.0
@@ -1186,6 +1294,7 @@ class LyricsWindow(QWidget):
         self.bridge.update_applied.connect(self.on_update_applied)
         if poll:
             threading.Thread(target=self._poll_loop, daemon=True).start()
+            threading.Thread(target=self._latency_loop, daemon=True).start()
 
         self.tick = QTimer(self, interval=16, timeout=self.update)
         self.tick.start()
@@ -1313,7 +1422,7 @@ class LyricsWindow(QWidget):
         # takes the sound to come out of your speakers (adjustable in Timing).
         self.word_timed = any(wt for _, _, wt in parsed)
         if self.word_timed:
-            extra = self.cfg.get("word_delay", 0.2) + ANIM_LEAD   # cancel the early start, then delay
+            extra = self.cfg.get("word_adjust", 0.1) + ANIM_LEAD   # cancel the early start, then adjust
             parsed = [(t + extra, text, [w + extra if w is not None else None for w in wt] if wt else wt)
                       for t, text, wt in parsed]
         lines = []
@@ -1340,6 +1449,16 @@ class LyricsWindow(QWidget):
         while True:
             self.bridge.player_state.emit(read_player(self.player))
             time.sleep(POLL_SECONDS)
+
+    def _latency_loop(self):
+        while True:
+            if self.cfg.get("auto_latency", True):
+                sec, desc = detect_audio_latency()
+                self.audio_latency = sec or 0.0
+                self.audio_output = desc
+            else:
+                self.audio_latency, self.audio_output = 0.0, "not measured (turned off)"
+            time.sleep(LATENCY_CHECK_SECONDS)
 
     def on_player_state(self, st):
         if st and "error" in st:
@@ -1427,7 +1546,7 @@ class LyricsWindow(QWidget):
         pos = st["position"]
         if st["status"] == "Playing":
             pos += time.monotonic() - st["stamp"]
-        return pos + ANIM_LEAD + self.total_offset()
+        return pos - self.audio_latency + ANIM_LEAD + self.total_offset()
 
     def song_offset(self):
         return self.cfg.setdefault("song_offsets", {}).get(self.track or "", 0.0)
@@ -1849,11 +1968,18 @@ class LyricsWindow(QWidget):
 
     def nudge_word_delay(self, delta):
         """Fine-tune exact (word-by-word) timing for every song."""
-        self.cfg["word_delay"] = round(clamp(self.cfg.get("word_delay", 0.2) + delta, -1.0, 1.5), 2)
+        self.cfg["word_adjust"] = round(clamp(self.cfg.get("word_adjust", 0.1) + delta, -1.0, 1.5), 2)
         save_config(self.cfg)
         self.reload_lines()
         note = "" if self.word_timed else " (applies to word-timed songs)"
-        self.show_toast(f"Word timing delay: {self.cfg['word_delay']:.2f}s{note}", 2)
+        self.show_toast(f"Word timing: {self.cfg['word_adjust']:+.2f}s on top of audio delay{note}", 2)
+
+    def toggle_auto_latency(self):
+        self.cfg["auto_latency"] = not self.cfg.get("auto_latency", True)
+        save_config(self.cfg)
+        if not self.cfg["auto_latency"]:
+            self.audio_latency, self.audio_output = 0.0, "not measured (turned off)"
+        self.show_toast("Measuring audio delay" if self.cfg["auto_latency"] else "Audio delay: off", 1.5)
 
     def toggle_whole_lines(self):
         self.cfg["whole_lines"] = not self.cfg.get("whole_lines", False)
@@ -1996,9 +2122,14 @@ class LyricsWindow(QWidget):
             src = sync.addAction(f"Lyrics from: {self.lyrics_source}")
             src.setEnabled(False)
         sync.addSeparator()
-        delay = self.cfg.get("word_delay", 0.2)
-        dl = sync.addAction(f"Word timing delay: {delay:.2f}s")
-        dl.setEnabled(False)
+        lat = QAction("Measure audio delay automatically", sync, checkable=True,
+                      checked=self.cfg.get("auto_latency", True))
+        lat.triggered.connect(self.toggle_auto_latency)
+        sync.addAction(lat)
+        info = sync.addAction(f"    {self.audio_output}: {self.audio_latency:.2f}s")
+        info.setEnabled(False)
+        adj = sync.addAction(f"Word timing fine-tune: {self.cfg.get('word_adjust', 0.1):+.2f}s")
+        adj.setEnabled(False)
         sync.addAction("    Words come in too early  →  delay more (+0.05s)", lambda: self.nudge_word_delay(0.05))
         sync.addAction("    Words come in too late  →  delay less (−0.05s)", lambda: self.nudge_word_delay(-0.05))
         sync.addSeparator()

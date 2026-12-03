@@ -21,6 +21,7 @@ the pace of the song.
 - **Frameless window.** You can resize it to any shape, from a thin bar to a tall panel, and the layout adapts. Position and size are remembered
 - **Media controls** (optional): previous, play/pause and next buttons at the bottom. By default they show when you hover over the window, and right-click → Media controls switches them to always showing or hidden
 - **Shows the lyrics source** in the corner (e.g. *NetEase · word timing*, *lrclib · line timing*). Right-click → *Show lyrics source* turns it off
+- **Measures your audio delay.** It reads from PipeWire/PulseAudio how long sound takes to reach your speakers or headphones (Bluetooth included) and shifts the lyrics to match. It re-checks every few seconds, so switching outputs just works
 - **Falls back** to scrollable plain lyrics when no synced version exists
 
 ![Bar layout](docs/bar.png)
@@ -57,7 +58,7 @@ On other distros, install PyQt6 and playerctl with your package manager.
 | Always on top | `T` |
 | Re-fetch lyrics | `R` |
 | Play-pause / previous / next | Buttons at the bottom middle, or `Space` / `←` / `→` |
-| Word-timed lyrics too early / too late | `.` / `,` (0.05 s steps, every song), or right-click → Timing |
+| Word-timed lyrics too early / too late | `.` / `,` (0.05 s steps on top of the measured audio delay), or right-click → Timing |
 | Word by word / whole line at once | `W`, or right-click → Timing |
 | Check for updates / install update | `U`, or right-click → Updates |
 | Menu (size presets, background opacity, …) | Right-click |
