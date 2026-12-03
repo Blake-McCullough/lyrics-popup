@@ -1671,9 +1671,14 @@ class LyricsWindow(QWidget):
             self._draw_card_info(p, card_box)
             return
         if line is not None:
-            self._draw_line(p, line, pos, box)
             if line.intro and self.state:
-                self._draw_intro_artist(p, line, pos, box)
+                # title card before the first lyric: leave room for the artist
+                # underneath, above the play/pause buttons
+                title_box = box.adjusted(0, 0, 0, -70 * self.ui())
+                self._draw_line(p, line, pos, title_box)
+                self._draw_intro_artist(p, line, pos, title_box)
+            else:
+                self._draw_line(p, line, pos, box)
         elif self.lines:
             pass                      # between lines: show nothing until the next one
         elif self.message:
@@ -2056,10 +2061,11 @@ class LyricsWindow(QWidget):
 
     def _draw_intro_artist(self, p, line, pos, box):
         e = ease_out(clamp((pos - 0.6) / 0.8)) * (1 - clamp((pos - line.exit_start) / EXIT_SECONDS))
+        u = self.ui()
         p.setOpacity(e)
-        p.setFont(self.fonts.get(self.fonts.family("sans"), 16, QFont.Weight.Normal))
+        p.setFont(self.fonts.get(self.fonts.family("sans"), round(16 * u), QFont.Weight.Normal))
         p.setPen(self.accent)
-        p.drawText(QRectF(box.x(), box.bottom() - 4, box.width(), 30),
+        p.drawText(QRectF(box.x(), box.bottom() + 4 * u, box.width(), 30 * u),
                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, self.state["artist"])
         p.setOpacity(1)
 
