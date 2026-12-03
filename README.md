@@ -67,6 +67,8 @@ On other distros, install PyQt6 and playerctl with your package manager.
 lyrics-popup --player spotify   # only follow one player (see `playerctl -l`)
 lyrics-popup --wayland          # run natively on Wayland instead of XWayland
 lyrics-popup --update           # pull the latest version and exit
+lyrics-popup --check           # what NetEase / lrclib have for the playing song
+lyrics-popup --check "A-Trak - Coming Home"   # ...or for any song
 lyrics-popup --version          # show the installed version
 ```
 

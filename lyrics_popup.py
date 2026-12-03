@@ -369,6 +369,93 @@ def _ne_best_match(songs, artist, title, length):
     return best
 
 
+def _fmt_time(sec):
+    sec = int(round(sec or 0))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def check_song(artist, title, length=0):
+    """Print what each lyrics source has for a song (for `lyrics-popup --check`)."""
+    global _ne_paused_until
+    _ne_paused_until = 0.0        # always really try NetEase here
+    print(f"Song:     {artist} - {title}" + (f"  ({_fmt_time(length)})" if length else ""))
+    print()
+
+    # --- NetEase
+    ne_word, ne_line = False, False
+    t0 = time.monotonic()
+    try:
+        songs = []
+        query = f"{_clean_title(title)} {artist}".strip()
+        for url in ("https://music.163.com/api/search/get/web",
+                    "https://music.163.com/api/cloudsearch/pc"):
+            res = _ne_request(url, {"s": query, "type": 1, "limit": 15, "offset": 0})
+            songs = ((res or {}).get("result") or {}).get("songs") or []
+            if songs:
+                break
+        print(f"NetEase:  reachable ✓  ({time.monotonic() - t0:.1f}s)")
+    except urllib.error.HTTPError as e:
+        print(f"NetEase:  answered with an error (HTTP {e.code}). It may be blocking requests.")
+        songs = None
+    except OSError as e:
+        reason = getattr(e, "reason", e)
+        print(f"NetEase:  NOT reachable ✗  ({reason})")
+        print("          It's probably blocked or very slow from your connection, so the app")
+        print("          will skip it. Untick right-click > Timing > Use NetEase word timing.")
+        songs = None
+    if songs is not None:
+        print(f"          search found {len(songs)} result(s)")
+        song = _ne_best_match(songs, artist, title, length)
+        if not song:
+            print("          no matching song (title, artist and length must all match)")
+            for cand in songs[:5]:
+                names = ", ".join(a.get("name", "") for a in (cand.get("artists") or cand.get("ar") or []))
+                dur = (cand.get("duration") or cand.get("dt") or 0) / 1000
+                print(f"            - {cand.get('name')} by {names} ({_fmt_time(dur)})")
+        else:
+            names = ", ".join(a.get("name", "") for a in (song.get("artists") or song.get("ar") or []))
+            dur = (song.get("duration") or song.get("dt") or 0) / 1000
+            print(f"          match: {song.get('name')} by {names} ({_fmt_time(dur)})  "
+                  f"https://music.163.com/#/song?id={song['id']}")
+            got = fetch_netease(artist, title, length) or {}
+            ne_word, ne_line = bool(got.get("yrc")), bool(got.get("lrc"))
+            if ne_word:
+                n = sum(1 for _, text, _ in parse_yrc(got["yrc"]) if text)
+                print(f"          word-by-word timing: YES ✓  ({n} lines)")
+            elif ne_line:
+                print("          word-by-word timing: no (line timing only)")
+            else:
+                print("          no lyrics (or marked instrumental)")
+    print()
+
+    # --- lrclib
+    lr_synced = False
+    try:
+        data = _fetch_lrclib(artist, title, "", length)
+        if not data:
+            print("lrclib:   nothing found")
+        else:
+            lr_synced = bool(data.get("syncedLyrics"))
+            kind = "synced (line timing) ✓" if lr_synced else (
+                "instrumental" if data.get("instrumental") else "plain text only (no timing)")
+            print(f"lrclib:   {kind}")
+            print(f"          {data.get('trackName')} by {data.get('artistName')} "
+                  f"({_fmt_time(data.get('duration'))})  https://lrclib.net/api/get/{data.get('id')}")
+    except OSError as e:
+        print(f"lrclib:   NOT reachable ✗  ({getattr(e, 'reason', e)})")
+    print()
+
+    if ne_word:
+        use = "NetEase word-by-word timing (best)"
+    elif lr_synced:
+        use = "lrclib line timing (words are estimated)"
+    elif ne_line:
+        use = "NetEase line timing (words are estimated)"
+    else:
+        use = "no timed lyrics: plain text or 'No lyrics found'"
+    print(f"=> The app will use: {use}")
+
+
 def fetch_netease(artist, title, length):
     """Return {"yrc": str|None, "lrc": str|None} for a matching song, or None."""
     song = _ne_best_match(_ne_songs(f"{_clean_title(title)} {artist}".strip()), artist, title, length)
@@ -1775,8 +1862,23 @@ def main():
     ap.add_argument("--wayland", action="store_true", help="run natively on Wayland instead of XWayland")
     ap.add_argument("--update", action="store_true", help="pull the latest version from GitHub and exit")
     ap.add_argument("--version", action="store_true", help="print the installed version and exit")
+    ap.add_argument("--check", nargs="?", const="", metavar='"ARTIST - TITLE"',
+                    help="show what NetEase and lrclib have for the playing song (or the one given) and exit")
     args = ap.parse_args()
 
+    if args.check is not None:
+        if args.check:
+            if " - " not in args.check:
+                sys.exit('Give it as "Artist - Title", e.g. --check "A-Trak - Coming Home"')
+            artist, title = (x.strip() for x in args.check.split(" - ", 1))
+            length = 0
+        else:
+            st = read_player(args.player)
+            if not st or "error" in st:
+                sys.exit((st or {}).get("error") or 'Nothing is playing. Play a song, or use --check "Artist - Title"')
+            artist, title, length = st["artist"], st["title"], st["length"]
+        check_song(artist, title, length)
+        return
     if args.version:
         print("lyrics-popup", current_version())
         return
