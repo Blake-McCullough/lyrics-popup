@@ -54,7 +54,7 @@ if "--wayland" not in sys.argv:
 
 from PyQt6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QAction, QColor, QCursor, QFont, QFontDatabase, QFontMetricsF,
-                         QPainter, QPainterPath, QPen, QRadialGradient)
+                         QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient)
 from PyQt6.QtWidgets import QApplication, QMenu, QWidget
 
 APP = "lyrics-popup"
@@ -70,6 +70,7 @@ DEFAULT_CONFIG = {
     "x": None, "y": None, "w": 640, "h": 400,
     "on_top": True, "bg_alpha": 215, "offset": 0.0,
     "fullscreen": False,
+    "bg_style": "plain",   # "plain" (see-through levels) or "black_glass"
     "blur": False,         # frosted glass: blur whatever is behind the window (KDE)
     "auto_update_check": True,
     "netease": True,       # try NetEase word-by-word lyrics first
@@ -1593,15 +1594,18 @@ class LyricsWindow(QWidget):
         else:
             path.addRoundedRect(r, 18, 18)
         a = self.cfg["bg_alpha"]
-        p.fillPath(path, QColor(12, 12, 16, a))
-        glow = QRadialGradient(QPointF(r.width() * 0.8, r.height() * 1.1), max(r.width(), r.height()) * 0.9)
-        c = QColor(self.accent)
-        c.setAlpha(int(a * 0.28))
-        glow.setColorAt(0, c)
-        c2 = QColor(c)
-        c2.setAlpha(0)
-        glow.setColorAt(1, c2)
-        p.fillPath(path, glow)
+        if self.cfg.get("bg_style") == "black_glass":
+            self._paint_black_glass(p, path, r)
+        else:
+            p.fillPath(path, QColor(12, 12, 16, a))
+            glow = QRadialGradient(QPointF(r.width() * 0.8, r.height() * 1.1), max(r.width(), r.height()) * 0.9)
+            c = QColor(self.accent)
+            c.setAlpha(int(a * 0.28))
+            glow.setColorAt(0, c)
+            c2 = QColor(c)
+            c2.setAlpha(0)
+            glow.setColorAt(1, c2)
+            p.fillPath(path, glow)
         if not self._fullscreen:
             p.setPen(QColor(255, 255, 255, 26))
             p.drawPath(path)
@@ -1837,6 +1841,33 @@ class LyricsWindow(QWidget):
             self.start_update_check(manual=False)
         else:
             self.update_timer.stop()
+
+    def _paint_black_glass(self, p, path, r):
+        """Solid black, with soft light shades of the song's colour, like tinted glass."""
+        W, H = r.width(), r.height()
+        p.fillPath(path, QColor(0, 0, 0))
+
+        def blob(cx, cy, radius, color, alpha):
+            g = QRadialGradient(QPointF(cx, cy), radius)
+            c = QColor(color)
+            c.setAlpha(alpha)
+            g.setColorAt(0, c)
+            c2 = QColor(c)
+            c2.setAlpha(0)
+            g.setColorAt(1, c2)
+            p.fillPath(path, g)
+
+        size = max(W, H)
+        # slow drift so the light feels alive
+        t = time.monotonic() * 0.05
+        blob(W * (0.82 + 0.06 * math.sin(t)), H * (1.0 + 0.05 * math.cos(t)), size * 0.85, self.accent, 95)
+        blob(W * (0.12 + 0.05 * math.cos(t * 1.3)), H * (0.05 + 0.04 * math.sin(t)), size * 0.6,
+             self.accent.lighter(160), 55)
+        # glassy sheen across the top
+        sheen = QLinearGradient(QPointF(0, 0), QPointF(0, H * 0.45))
+        sheen.setColorAt(0, QColor(255, 255, 255, 22))
+        sheen.setColorAt(1, QColor(255, 255, 255, 0))
+        p.fillPath(path, sheen)
 
     def _draw_grip(self, p):
         """Little diagonal lines in the bottom-right corner = resize handle."""
@@ -2096,6 +2127,11 @@ class LyricsWindow(QWidget):
 
     def set_alpha(self, a):
         self.cfg["bg_alpha"] = a
+        self.cfg["bg_style"] = "plain"
+        save_config(self.cfg)
+
+    def set_black_glass(self):
+        self.cfg["bg_style"] = "black_glass"
         save_config(self.cfg)
 
     # ---------- frosted glass (KDE blur behind the window) ----------
@@ -2313,10 +2349,14 @@ class LyricsWindow(QWidget):
                              ("Large", (960, 600)), ("Tall", (380, 620))):
             size.addAction(name, lambda w=w, h=h: self.resize(w, h))
         sub = m.addMenu("Background")
+        plain = self.cfg.get("bg_style", "plain") != "black_glass"
         for name, a in (("Solid", 250), ("Normal", 215), ("Glassy", 150), ("Very see-through", 90)):
-            act = QAction(name, sub, checkable=True, checked=self.cfg["bg_alpha"] == a)
+            act = QAction(name, sub, checkable=True, checked=plain and self.cfg["bg_alpha"] == a)
             act.triggered.connect(lambda _, a=a: self.set_alpha(a))
             sub.addAction(act)
+        bg = QAction("Black glass (solid black, soft colour)", sub, checkable=True, checked=not plain)
+        bg.triggered.connect(self.set_black_glass)
+        sub.addAction(bg)
         sub.addSeparator()
         blur = QAction("Frosted glass (blur what's behind)", sub, checkable=True,
                        checked=self.cfg.get("blur", False))
