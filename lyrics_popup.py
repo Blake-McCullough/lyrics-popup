@@ -21,6 +21,7 @@ Controls:
   T                 toggle always on top
   R                 re-fetch lyrics
   Space / ← / →     play-pause / previous / next
+  . / ,             word-timed lyrics too early / too late (0.05s steps, all songs)
   W                 word by word / whole line at once
   U                 check for updates / install the waiting update
   Esc / Q           quit
@@ -68,6 +69,7 @@ DEFAULT_CONFIG = {
     "on_top": True, "bg_alpha": 215, "offset": 0.0,
     "auto_update_check": True,
     "netease": True,       # try NetEase word-by-word lyrics first
+    "word_delay": 0.2,     # seconds to delay exact word timing (sound takes a moment to reach you)
     "controls": "hover",   # media buttons: "hover", "always" or "off"
     "accent": "auto",   # or a colour like "#7dd3fc"
 }
@@ -1147,6 +1149,7 @@ class LyricsWindow(QWidget):
         self.track = None
         self.lines = []          # [Line] (only lines with text)
         self._parsed = None
+        self.word_timed = False
         self.lyrics_source = ""
         self.card = None
         self.card_t0 = 0.0
@@ -1297,6 +1300,13 @@ class LyricsWindow(QWidget):
     def show_synced(self, parsed):
         self.show_message("")
         self._parsed = parsed
+        # Exact word timing: don't show words early, and allow for the moment it
+        # takes the sound to come out of your speakers (adjustable in Timing).
+        self.word_timed = any(wt for _, _, wt in parsed)
+        if self.word_timed:
+            extra = self.cfg.get("word_delay", 0.2) + ANIM_LEAD   # cancel the early start, then delay
+            parsed = [(t + extra, text, [w + extra if w is not None else None for w in wt] if wt else wt)
+                      for t, text, wt in parsed]
         lines = []
         for k, (t, text, word_times) in enumerate(parsed):
             if not text.strip():
@@ -1814,6 +1824,14 @@ class LyricsWindow(QWidget):
         save_config(self.cfg)
         self.refetch()
 
+    def nudge_word_delay(self, delta):
+        """Fine-tune exact (word-by-word) timing for every song."""
+        self.cfg["word_delay"] = round(clamp(self.cfg.get("word_delay", 0.2) + delta, -1.0, 1.5), 2)
+        save_config(self.cfg)
+        self.reload_lines()
+        note = "" if self.word_timed else " (applies to word-timed songs)"
+        self.show_toast(f"Word timing delay: {self.cfg['word_delay']:.2f}s{note}", 2)
+
     def toggle_whole_lines(self):
         self.cfg["whole_lines"] = not self.cfg.get("whole_lines", False)
         save_config(self.cfg)
@@ -1952,6 +1970,12 @@ class LyricsWindow(QWidget):
             src = sync.addAction(f"Lyrics from: {self.lyrics_source}")
             src.setEnabled(False)
         sync.addSeparator()
+        delay = self.cfg.get("word_delay", 0.2)
+        dl = sync.addAction(f"Word timing delay: {delay:.2f}s")
+        dl.setEnabled(False)
+        sync.addAction("    Words come in too early  →  delay more (+0.05s)", lambda: self.nudge_word_delay(0.05))
+        sync.addAction("    Words come in too late  →  delay less (−0.05s)", lambda: self.nudge_word_delay(-0.05))
+        sync.addSeparator()
         whole = QAction("Show whole line at once", sync, checkable=True,
                         checked=self.cfg.get("whole_lines", False))
         whole.triggered.connect(self.toggle_whole_lines)
@@ -2013,6 +2037,10 @@ class LyricsWindow(QWidget):
             self.media("previous")
         elif k == Qt.Key.Key_Right:
             self.media("next")
+        elif k == Qt.Key.Key_Period:
+            self.nudge_word_delay(0.05)
+        elif k == Qt.Key.Key_Comma:
+            self.nudge_word_delay(-0.05)
         elif k == Qt.Key.Key_W:
             self.toggle_whole_lines()
         elif k == Qt.Key.Key_U:

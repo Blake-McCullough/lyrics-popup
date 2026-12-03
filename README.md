@@ -56,6 +56,7 @@ On other distros, install PyQt6 and playerctl with your package manager.
 | Always on top | `T` |
 | Re-fetch lyrics | `R` |
 | Play-pause / previous / next | Buttons at the bottom middle, or `Space` / `←` / `→` |
+| Word-timed lyrics too early / too late | `.` / `,` (0.05 s steps, every song), or right-click → Timing |
 | Word by word / whole line at once | `W`, or right-click → Timing |
 | Check for updates / install update | `U`, or right-click → Updates |
 | Menu (size presets, background opacity, …) | Right-click |
