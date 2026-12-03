@@ -188,38 +188,45 @@ def fetch_lyrics(artist, title, album, length, use_cache=True, use_netease=True)
       1. NetEase Cloud Music word-by-word lyrics (exact time for every word)
       2. lrclib.net synced lyrics (time for every line)
       3. NetEase line-synced lyrics
-    Returns {"yrc", "synced", "plain", "instrumental", "source"} or None.
+    NetEase versions are often a few seconds longer or shorter than yours, so a
+    NetEase match is only used if its lines start at the same moments as lrclib's
+    (it gets shifted if it's consistently early or late).
+    Returns {"yrc", "synced", "plain", "instrumental", "source", "shift"} or None.
     """
     suffix = "" if use_netease else "-lrclib"
-    cache_file = CACHE_DIR / f"{track_key(artist, title)}-v4{suffix}.json"
+    cache_file = CACHE_DIR / f"{track_key(artist, title)}-v5{suffix}.json"
     if use_cache and cache_file.exists():
         try:
             return json.loads(cache_file.read_text())
         except ValueError:
             pass
 
-    result, ne, data, lrclib_error = None, None, None, None
+    result, data, lrclib_error = None, None, None
     # Ask both sources at the same time; NetEase only gets a few seconds
     ne_job = _POOL.submit(_netease_safe, artist, title, length) if use_netease else None
     lr_job = _POOL.submit(_fetch_lrclib, artist, title, album, length)
+    try:
+        data = lr_job.result()
+    except Exception as e:
+        lrclib_error = e
+    ref = parse_lrc(data["syncedLyrics"]) if data and data.get("syncedLyrics") else None
+
+    ne = None
     if ne_job:
         try:
-            ne = ne_job.result(timeout=NE_MAX_WAIT)
+            cands = ne_job.result(timeout=NE_MAX_WAIT)
         except concurrent.futures.TimeoutError:
-            ne = None
+            cands = []
+        ne = ne_choose(cands, ref)
         if ne and ne.get("yrc"):
-            result = {"yrc": ne["yrc"], "synced": ne.get("lrc"), "plain": None,
-                      "instrumental": False, "source": "NetEase (word timing)"}
-    if not result:
-        try:
-            data = lr_job.result()
-        except Exception as e:
-            data, lrclib_error = None, e
-        if data and (data.get("syncedLyrics") or data.get("instrumental")):
-            result = {"synced": data.get("syncedLyrics"), "plain": data.get("plainLyrics"),
-                      "instrumental": bool(data.get("instrumental")), "source": "lrclib"}
+            result = {"yrc": ne["yrc"], "synced": None, "plain": None, "instrumental": False,
+                      "shift": ne["shift"], "source": "NetEase (word timing)"}
+    if not result and data and (data.get("syncedLyrics") or data.get("instrumental")):
+        result = {"synced": data.get("syncedLyrics"), "plain": data.get("plainLyrics"),
+                  "instrumental": bool(data.get("instrumental")), "source": "lrclib"}
     if not result and ne and ne.get("lrc"):
-        result = {"synced": ne["lrc"], "plain": None, "instrumental": False, "source": "NetEase"}
+        result = {"synced": ne["lrc"], "plain": None, "instrumental": False,
+                  "shift": ne["shift"], "source": "NetEase"}
     if not result and data and data.get("plainLyrics"):
         result = {"synced": None, "plain": data["plainLyrics"], "instrumental": False,
                   "source": "lrclib (no timing)"}
@@ -300,7 +307,7 @@ NE_HEADERS = {
 }
 NE_INSTRUMENTAL = ("纯音乐", "此歌曲为没有填词的纯音乐")
 NE_TIMEOUT = 3.5          # seconds per NetEase request
-NE_MAX_WAIT = 6.0         # never hold up the lyrics longer than this for NetEase
+NE_MAX_WAIT = 7.0         # never hold up the lyrics longer than this for NetEase
 NE_PAUSE = 30 * 60        # if NetEase can't be reached, stop asking for 30 minutes
 NE_HIDDEN_PAUSE = 12 * 3600  # if NetEase hides its search results from us, check again in 12 hours
 NE_SEARCH_URLS = ("https://music.163.com/api/search/get/web",
@@ -313,7 +320,7 @@ def _netease_safe(artist, title, length):
     try:
         return fetch_netease(artist, title, length)
     except Exception:
-        return None  # unofficial API: if it breaks, lrclib is used instead
+        return []  # unofficial API: if it breaks, lrclib is used instead
 
 
 def _ne_request(url, form=None):
@@ -374,25 +381,139 @@ def _ne_songs(query):
     return _ne_search(query)[0]
 
 
-def _ne_best_match(songs, artist, title, length):
-    """Same title, same artist, and (when known) the same length, so the timing fits."""
+NE_LENGTH_SLACK = 15     # NetEase copies are often a few seconds longer/shorter
+NE_MAX_CANDIDATES = 2
+# Words that mean "a different recording". Skipped unless your song has them too.
+NE_VARIANTS = ("instrumental", "karaoke", "acoustic", "live", "remix", "cover", "piano",
+               "orchestra", "philharmonic", "symphon", "sped up", "slowed", "nightcore",
+               "8d", "demo", "a cappella", "acapella", "unplugged", "extended", "radio edit")
+
+
+def _ne_candidates(songs, artist, title, length):
+    """Songs with the same title and artist, closest length first: [(song, length diff)]."""
     want_t, want_a = _norm(title), _norm(artist)
-    best, best_score = None, None
+    want_raw = f"{title} {artist}".lower()
+    out, seen = [], set()
     for song in songs:
         name = _norm(song.get("name", ""))
-        artists = [_norm(a.get("name", "")) for a in (song.get("artists") or song.get("ar") or [])]
+        artist_list = song.get("artists") or song.get("ar") or []
+        artists = [_norm(a.get("name", "")) for a in artist_list]
+        raw = (song.get("name", "") + " " + " ".join(a.get("name", "") for a in artist_list)
+               + " " + " ".join(song.get("alia") or song.get("alias") or [])).lower()
         dur = (song.get("duration") or song.get("dt") or 0) / 1000
         title_ok = name == want_t or (min(len(name), len(want_t)) >= 3 and (want_t in name or name in want_t))
         artist_ok = not want_a or any(a and (a in want_a or want_a in a) for a in artists)
         if not (title_ok and artist_ok):
             continue
+        if any(re.search(r"\b" + re.escape(v), raw) and v not in want_raw for v in NE_VARIANTS):
+            continue
         diff = abs(dur - length) if (length and dur) else 0
-        if diff > 3:
-            continue  # a different version (radio edit, live...) would be out of sync
-        score = diff + (0 if name == want_t else 1)
-        if best is None or score < best_score:
-            best, best_score = song, score
-    return best
+        if diff > NE_LENGTH_SLACK:
+            continue
+        key = (name, round(dur))
+        if key in seen:
+            continue                     # same title & length = same upload again
+        seen.add(key)
+        out.append((song, diff, 0 if name == want_t else 1))
+    out.sort(key=lambda c: (c[1] + c[2] * 2))
+    return [(s_, d) for s_, d, _ in out]
+
+
+def _ne_lyrics(sid):
+    """{"yrc": str|None, "lrc": str|None}, "instrumental", or None."""
+    line_lrc = None
+    for url in (f"https://music.163.com/api/song/lyric/v1?id={sid}&cp=false&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1",
+                f"https://music.163.com/api/song/lyric?id={sid}&os=pc&lv=-1&kv=-1&tv=-1&yv=-1"):
+        try:
+            res = _ne_request(url)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(res, dict):
+            continue
+        yrc = (res["yrc"].get("lyric") or "").strip() if isinstance(res.get("yrc"), dict) else ""
+        lrc = (res["lrc"].get("lyric") or "").strip() if isinstance(res.get("lrc"), dict) else ""
+        if any(mark in lrc for mark in NE_INSTRUMENTAL):
+            return "instrumental"
+        if yrc and any(text for _, text, _ in parse_yrc(yrc)):
+            return {"yrc": yrc, "lrc": lrc or None}
+        if lrc and any(text for _, text, _ in parse_lrc(lrc)):
+            line_lrc = line_lrc or lrc
+    return {"yrc": None, "lrc": line_lrc} if line_lrc else None
+
+
+def fetch_netease(artist, title, length):
+    """Search NetEase and download lyrics for the best few matches.
+    Returns [{"song", "diff", "yrc", "lrc"}, ...] (not yet checked against lrclib)."""
+    songs = _ne_songs(f"{_clean_title(title)} {artist}".strip())
+    found = []
+    for song, diff in _ne_candidates(songs, artist, title, length)[:NE_MAX_CANDIDATES]:
+        lyr = _ne_lyrics(song["id"])
+        if lyr == "instrumental":
+            return []
+        if lyr:
+            found.append(dict(lyr, song=song, diff=diff))
+            if lyr.get("yrc") and diff <= 3:
+                break                     # good enough, don't fetch more
+    return found
+
+
+def _line_key(text):
+    return re.sub(r"[^\w]", "", text.lower())
+
+
+def align_offset(lines, ref):
+    """Compare when the same lines start in two lyric versions.
+    Returns (shift to add to `lines`, matched line count); shift is None if they don't agree."""
+    ref = [(t, _line_key(x)) for t, x, *_ in ref if _line_key(x)]
+    mine = [(t, _line_key(x)) for t, x, *_ in lines if _line_key(x)]
+    diffs, j = [], 0
+    for t, k in mine:
+        for jj in range(j, min(j + 8, len(ref))):
+            if ref[jj][1] == k:
+                diffs.append(ref[jj][0] - t)
+                j = jj + 1
+                break
+    if len(diffs) < max(3, 0.3 * len(mine)):
+        return None, len(diffs)
+    diffs.sort()
+    med = diffs[len(diffs) // 2]
+    spread = sorted(abs(d - med) for d in diffs)[len(diffs) // 2]
+    if spread > 0.4:
+        return None, len(diffs)          # lines don't move together: a different edit
+    return med, len(diffs)
+
+
+def ne_choose(cands, ref, explain=None):
+    """Pick a NetEase result whose timing fits your song. `ref` = lrclib synced lines.
+    Returns {"yrc", "lrc", "shift", "song", "note"} or None."""
+    say = explain or (lambda *_: None)
+    fallback = None
+    for c in cands:
+        lines = parse_yrc(c["yrc"]) if c.get("yrc") else parse_lrc(c["lrc"])
+        kind = "word" if c.get("yrc") else "line"
+        if ref:
+            shift, n = align_offset(lines, ref)
+            if shift is not None:
+                note = f"{n} lines line up with lrclib" + (
+                    f" after shifting {shift:+.1f}s" if abs(shift) >= 0.05 else "")
+                pick = dict(c, shift=round(shift, 3), note=note)
+            elif c["diff"] <= 3:
+                note = f"length matches (only {n} lines could be compared)"
+                pick = dict(c, shift=0.0, note=note)
+            else:
+                say(c, kind, False, f"lines don't line up with lrclib ({n} compared): a different edit")
+                continue
+        elif c["diff"] <= 3:
+            note = "length matches"
+            pick = dict(c, shift=0.0, note=note)
+        else:
+            say(c, kind, False, "length differs and lrclib has no timing to compare against")
+            continue
+        say(c, kind, True, note)
+        if pick.get("yrc"):
+            return pick
+        fallback = fallback or pick
+    return fallback
 
 
 def _fmt_time(sec):
@@ -429,46 +550,60 @@ def check_song(artist, title, length=0):
             print("          to you. The app notices this and skips NetEase for 12 hours at a time.")
             print("          You can untick right-click > Timing > Use NetEase word timing.")
             songs = None
+    # lrclib first: NetEase results are checked against its timing
+    lr_synced, data, lr_error = False, None, None
+    try:
+        data = _fetch_lrclib(artist, title, "", length)
+    except OSError as e:
+        lr_error = getattr(e, "reason", e)
+    ref = parse_lrc(data["syncedLyrics"]) if data and data.get("syncedLyrics") else None
+
     if songs is not None:
-        print(f"          search found {len(songs)} result(s)")
-        song = _ne_best_match(songs, artist, title, length)
-        if not song:
-            print("          no matching song (title, artist and length must all match)")
+        cands = _ne_candidates(songs, artist, title, length)
+        print(f"          {len(songs)} result(s), {len(cands)} with the right title, artist and about the right length")
+        if not cands:
             for cand in songs[:5]:
                 names = ", ".join(a.get("name", "") for a in (cand.get("artists") or cand.get("ar") or []))
                 dur = (cand.get("duration") or cand.get("dt") or 0) / 1000
                 print(f"            - {cand.get('name')} by {names} ({_fmt_time(dur)})")
-        else:
+        got = []
+        for song, diff in cands[:NE_MAX_CANDIDATES + 1]:
+            lyr = _ne_lyrics(song["id"])
             names = ", ".join(a.get("name", "") for a in (song.get("artists") or song.get("ar") or []))
             dur = (song.get("duration") or song.get("dt") or 0) / 1000
-            print(f"          match: {song.get('name')} by {names} ({_fmt_time(dur)})  "
+            print(f"          - {song.get('name')} by {names} ({_fmt_time(dur)}, {diff:.0f}s off)  "
                   f"https://music.163.com/#/song?id={song['id']}")
-            got = fetch_netease(artist, title, length) or {}
-            ne_word, ne_line = bool(got.get("yrc")), bool(got.get("lrc"))
-            if ne_word:
-                n = sum(1 for _, text, _ in parse_yrc(got["yrc"]) if text)
-                print(f"          word-by-word timing: YES ✓  ({n} lines)")
-            elif ne_line:
-                print("          word-by-word timing: no (line timing only)")
+            if lyr == "instrumental":
+                print("              marked instrumental")
+            elif not lyr:
+                print("              no lyrics (or the lyrics request was blocked)")
             else:
-                print("          no lyrics (or marked instrumental)")
+                print("              timing: " + ("word-by-word ✓" if lyr.get("yrc") else "lines only"))
+                got.append(dict(lyr, song=song, diff=diff))
+
+        def explain(c, kind, ok, note):
+            print(f"              {'✓ use' if ok else '✗ skip'} {c['song'].get('name')} "
+                  f"({_fmt_time((c['song'].get('duration') or c['song'].get('dt') or 0) / 1000)}, "
+                  f"{kind} timing): {note}")
+        if got:
+            print("          checking timing against lrclib:")
+        chosen = ne_choose(got, ref, explain)
+        ne_word = bool(chosen and chosen.get("yrc"))
+        ne_line = bool(chosen and chosen.get("lrc"))
     print()
 
     # --- lrclib
-    lr_synced = False
-    try:
-        data = _fetch_lrclib(artist, title, "", length)
-        if not data:
-            print("lrclib:   nothing found")
-        else:
-            lr_synced = bool(data.get("syncedLyrics"))
-            kind = "synced (line timing) ✓" if lr_synced else (
-                "instrumental" if data.get("instrumental") else "plain text only (no timing)")
-            print(f"lrclib:   {kind}")
-            print(f"          {data.get('trackName')} by {data.get('artistName')} "
-                  f"({_fmt_time(data.get('duration'))})  https://lrclib.net/api/get/{data.get('id')}")
-    except OSError as e:
-        print(f"lrclib:   NOT reachable ✗  ({getattr(e, 'reason', e)})")
+    if lr_error:
+        print(f"lrclib:   NOT reachable ✗  ({lr_error})")
+    elif not data:
+        print("lrclib:   nothing found")
+    else:
+        lr_synced = bool(data.get("syncedLyrics"))
+        kind = "synced (line timing) ✓" if lr_synced else (
+            "instrumental" if data.get("instrumental") else "plain text only (no timing)")
+        print(f"lrclib:   {kind}")
+        print(f"          {data.get('trackName')} by {data.get('artistName')} "
+              f"({_fmt_time(data.get('duration'))})  https://lrclib.net/api/get/{data.get('id')}")
     print()
 
     if ne_word:
@@ -480,30 +615,6 @@ def check_song(artist, title, length=0):
     else:
         use = "no timed lyrics: plain text or 'No lyrics found'"
     print(f"=> The app will use: {use}")
-
-
-def fetch_netease(artist, title, length):
-    """Return {"yrc": str|None, "lrc": str|None} for a matching song, or None."""
-    song = _ne_best_match(_ne_songs(f"{_clean_title(title)} {artist}".strip()), artist, title, length)
-    if not song:
-        return None
-    sid = song["id"]
-    line_lrc = None
-    for url in (f"https://music.163.com/api/song/lyric/v1?id={sid}&cp=false&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1",
-                f"https://music.163.com/api/song/lyric?id={sid}&os=pc&lv=-1&kv=-1&tv=-1&yv=-1"):
-        try:
-            res = _ne_request(url)
-        except (OSError, ValueError):
-            continue
-        yrc = (((res or {}).get("yrc") or {}).get("lyric") or "").strip()
-        lrc = (((res or {}).get("lrc") or {}).get("lyric") or "").strip()
-        if any(mark in lrc for mark in NE_INSTRUMENTAL):
-            return None
-        if yrc and any(text for _, text, _ in parse_yrc(yrc)):
-            return {"yrc": yrc, "lrc": lrc or None}
-        if lrc and any(text for _, text, _ in parse_lrc(lrc)):
-            line_lrc = line_lrc or lrc
-    return {"yrc": None, "lrc": line_lrc} if line_lrc else None
 
 
 TIMESTAMP = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
@@ -1233,6 +1344,10 @@ class LyricsWindow(QWidget):
             parsed = parse_yrc(res["yrc"])
         if res and not parsed and res.get("synced"):
             parsed = parse_lrc(res["synced"])
+        shift = (res or {}).get("shift") or 0.0
+        if parsed and shift:
+            parsed = [(t + shift, text, [w + shift if w is not None else None for w in wt] if wt else wt)
+                      for t, text, wt in parsed]
         if parsed and not any(text for _, text, _ in parsed):
             parsed = None
         if err:
