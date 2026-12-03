@@ -50,8 +50,7 @@ if "--wayland" not in sys.argv:
 from PyQt6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QAction, QColor, QCursor, QFont, QFontDatabase, QFontMetricsF,
                          QPainter, QPainterPath, QPen, QRadialGradient)
-from PyQt6.QtWidgets import (QApplication, QLabel, QMenu,
-                             QScrollArea, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import QApplication, QMenu, QWidget
 
 APP = "lyrics-popup"
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP
@@ -191,14 +190,14 @@ def fetch_lyrics(artist, title, album, length, use_cache=True, use_netease=True)
     Returns {"yrc", "synced", "plain", "instrumental", "source"} or None.
     """
     suffix = "" if use_netease else "-lrclib"
-    cache_file = CACHE_DIR / f"{track_key(artist, title)}-v3{suffix}.json"
+    cache_file = CACHE_DIR / f"{track_key(artist, title)}-v4{suffix}.json"
     if use_cache and cache_file.exists():
         try:
             return json.loads(cache_file.read_text())
         except ValueError:
             pass
 
-    result, ne, lrclib_error = None, None, None
+    result, ne, data, lrclib_error = None, None, None, None
     if use_netease:
         try:
             ne = fetch_netease(artist, title, length)
@@ -212,11 +211,14 @@ def fetch_lyrics(artist, title, album, length, use_cache=True, use_netease=True)
             data = _fetch_lrclib(artist, title, album, length)
         except Exception as e:
             data, lrclib_error = None, e
-        if data:
+        if data and (data.get("syncedLyrics") or data.get("instrumental")):
             result = {"synced": data.get("syncedLyrics"), "plain": data.get("plainLyrics"),
                       "instrumental": bool(data.get("instrumental")), "source": "lrclib"}
     if not result and ne and ne.get("lrc"):
         result = {"synced": ne["lrc"], "plain": None, "instrumental": False, "source": "NetEase"}
+    if not result and data and data.get("plainLyrics"):
+        result = {"synced": None, "plain": data["plainLyrics"], "instrumental": False,
+                  "source": "lrclib (no timing)"}
     if not result:
         if lrclib_error:
             raise lrclib_error
@@ -230,24 +232,60 @@ def fetch_lyrics(artist, title, album, length, use_cache=True, use_netease=True)
     return result
 
 
+def _first_artist(artist):
+    return re.split(r"\s*(?:,|;|&|/| x | feat\.?| ft\.?| featuring | and )\s*", artist, flags=re.I)[0]
+
+
+def _same_song(r, artist, title, length):
+    """Is this lrclib entry the same recording? (artist uploads vary a lot:
+    'A-Trak', 'A‐Trak & Ferreck Dawn', 'A-Trak; Ferreck Dawn', ...)"""
+    want_t, have_t = _norm(title), _norm(r.get("trackName") or "")
+    if not have_t or not (want_t == have_t or (min(len(want_t), len(have_t)) >= 3
+                                               and (want_t in have_t or have_t in want_t))):
+        return False
+    want_a = _norm(_first_artist(artist)).replace(" ", "")
+    have_a = _norm(r.get("artistName") or "").replace(" ", "")
+    if want_a and want_a not in have_a and have_a not in want_a:
+        return False
+    dur = r.get("duration") or 0
+    return not (length and dur and abs(dur - length) > 3)
+
+
 def _fetch_lrclib(artist, title, album, length):
+    """Best lrclib entry, strongly preferring one with synced (timed) lyrics.
+
+    The exact match often turns out to be an upload without timing while other
+    uploads of the same song have it, so keep searching until a synced one is found.
+    """
     api = "https://lrclib.net/api"
     q = urllib.parse.urlencode
-    data = None
-
+    exact = None
     if artist:
         params = {"artist_name": artist, "track_name": title}
         if album:
             params["album_name"] = album
         if length:
             params["duration"] = round(length)
-        data = _http_json(f"{api}/get?{q(params)}")
-        if not data:
-            data = _pick(_http_json(f"{api}/search?{q({'artist_name': artist, 'track_name': title})}"), length)
-    if not data:
-        clean = _clean_title(title)
-        data = _pick(_http_json(f"{api}/search?{q({'q': f'{artist} {clean}'.strip()})}"), length)
-    return data
+        exact = _http_json(f"{api}/get?{q(params)}")
+        if exact and exact.get("syncedLyrics"):
+            return exact
+
+    clean = _clean_title(title)
+    searches = []
+    if artist:
+        searches.append({"artist_name": artist, "track_name": title})
+        first = _first_artist(artist)
+        searches.append({"q": f"{first} {clean}"})
+    searches.append({"track_name": clean})
+    candidates = [exact] if exact else []
+    for params in searches:
+        found = [r for r in (_http_json(f"{api}/search?{q(params)}") or [])
+                 if _same_song(r, artist, title, length)]
+        synced = [r for r in found if r.get("syncedLyrics")]
+        if synced:
+            return _pick(synced, length)
+        candidates += found
+    return _pick(candidates, length) if candidates else None
 
 
 # ---- NetEase Cloud Music (unofficial API; may stop working at any time) ----
@@ -870,36 +908,87 @@ class LyricsWindow(QWidget):
             QTimer.singleShot(8000, lambda: self.start_update_check(manual=False))
             self.update_timer.start()
 
-    # ---------- plain (unsynced) lyrics fallback ----------
+    # ---------- plain (unsynced) lyrics ----------
+    # No timing available: show the lyrics as a big, readable column that
+    # scrolls along with the song's progress. Scroll wheel moves it by hand.
     def _build_plain_view(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(26, 54, 26, 10)
-        self.plain = QScrollArea()
-        self.plain.setWidgetResizable(True)
-        self.plain.setFrameShape(QScrollArea.Shape.NoFrame)
-        self.plain.setStyleSheet(
-            "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"
-            "QScrollBar:vertical { width: 6px; background: transparent; }"
-            "QScrollBar::handle:vertical { background: rgba(255,255,255,60); border-radius: 3px; }"
-            "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }")
-        self.plain_lbl = QLabel("")
-        self.plain_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-        self.plain_lbl.setWordWrap(True)
-        self.plain_lbl.setStyleSheet("color: rgba(255,255,255,215); font-size: 16px;")
-        self.plain.setWidget(self.plain_lbl)
-        root.addWidget(self.plain, 1)
-        self.plain.hide()
+        self.plain_text = []          # lyric lines ("" = paragraph break)
+        self._plain_rows = []         # wrapped rows: (text, y)
+        self._plain_key = None
+        self._plain_scroll = 0.0
+        self._plain_manual_until = 0.0
+
+    def _plain_layout(self, W):
+        px = int(clamp(W / 24, 15, 30))
+        key = (W, px, len(self.plain_text))
+        if key == self._plain_key:
+            return px
+        self._plain_key = key
+        font = self.fonts.get(self.fonts.family("sans"), px, QFont.Weight.DemiBold)
+        fm = QFontMetricsF(font)
+        rows, y, lh = [], 0.0, px * 1.45
+        for line in self.plain_text:
+            if not line.strip():
+                y += lh * 0.6
+                continue
+            cur = ""
+            for word in line.split():
+                test = f"{cur} {word}".strip()
+                if cur and fm.horizontalAdvance(test) > W:
+                    rows.append((cur, y))
+                    y += lh
+                    cur = word
+                else:
+                    cur = test
+            if cur:
+                rows.append((cur, y))
+                y += lh
+        self._plain_rows = rows
+        self._plain_height = y
+        return px
+
+    def _draw_plain(self, p, box):
+        px = self._plain_layout(int(box.width()))
+        font = self.fonts.get(self.fonts.family("sans"), px, QFont.Weight.DemiBold)
+        total = self._plain_height
+        focus_y = box.height() * 0.42
+        st = self.state
+        if time.monotonic() > self._plain_manual_until and st and st["length"]:
+            # follow the song: skip a short intro/outro, scroll through the rest
+            pos = self.current_position()
+            prog = clamp((pos - st["length"] * 0.06) / (st["length"] * 0.86))
+            target = prog * total - focus_y
+            self._plain_scroll += (target - self._plain_scroll) * 0.06
+        self._plain_scroll = clamp(self._plain_scroll, -focus_y, max(-focus_y, total - focus_y))
+        p.save()
+        p.setClipRect(box)
+        p.setFont(font)
+        fm = QFontMetricsF(font)
+        for text, y in self._plain_rows:
+            sy = box.y() + y - self._plain_scroll
+            if sy < box.y() - px * 2 or sy > box.bottom() + px:
+                continue
+            dist = abs((y - self._plain_scroll) - focus_y) / max(1.0, box.height() * 0.55)
+            p.setOpacity(clamp(1 - dist * 0.8, 0.12, 1))
+            x = box.x() + (box.width() - fm.horizontalAdvance(text)) / 2
+            base = QPointF(x, sy + fm.ascent())
+            p.setPen(QColor(0, 0, 0, 150))
+            p.drawText(base + QPointF(0, 1.5), text)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(base, text)
+        p.restore()
 
     # ---------- content ----------
     def show_message(self, text):
         self.lines, self.starts, self.message = [], [], text
-        self.plain.hide()
+        self.plain_text = []
 
     def show_plain(self, text):
         self.show_message("")
-        self.plain_lbl.setText(text)
-        self.plain.verticalScrollBar().setValue(0)
-        self.plain.show()
+        self.plain_text = text.splitlines()
+        self._plain_key = None
+        self._plain_scroll = 0.0
+        self._plain_manual_until = 0.0
 
     def show_synced(self, parsed):
         self.show_message("")
@@ -1050,10 +1139,11 @@ class LyricsWindow(QWidget):
         self._draw_controls(p)
         self._draw_update_bar(p)
 
-        if self.plain.isVisible():
-            return
         reserve = 40 if self.cfg.get("controls") == "always" and self.state else 0
         box = QRectF(30, 50, max(10, self.width() - 60), max(10, self.height() - 92 - reserve))
+        if self.plain_text:
+            self._draw_plain(p, box)
+            return
         if line is not None:
             self._draw_line(p, line, pos, box)
             if line.intro and self.state:
@@ -1283,8 +1373,13 @@ class LyricsWindow(QWidget):
         p.setFont(self.fonts.get(sans, 13, QFont.Weight.Normal))
         p.setPen(self.accent)
         fm2 = QFontMetricsF(p.font())
-        p.drawText(QPointF(x, 30), fm2.elidedText(st["artist"], Qt.TextElideMode.ElideRight,
-                                                   max(0, self.width() - x - 20)))
+        artist = fm2.elidedText(st["artist"], Qt.TextElideMode.ElideRight, max(0, self.width() - x - 20))
+        p.drawText(QPointF(x, 30), artist)
+        if self.plain_text:
+            x2 = x + fm2.horizontalAdvance(artist) + 10
+            p.setFont(self.fonts.get(sans, 11, QFont.Weight.Normal))
+            p.setPen(QColor(255, 255, 255, 120))
+            p.drawText(QPointF(x2, 30), "· no timing, scrolling with the song")
         if abs(self.total_offset()) > 1e-6:
             p.setFont(self.fonts.get(sans, 11, QFont.Weight.Normal))
             p.setPen(QColor(255, 255, 255, 110))
@@ -1492,10 +1587,12 @@ class LyricsWindow(QWidget):
         self.unsetCursor()
 
     def wheelEvent(self, e):
-        """Ctrl + scroll = grow/shrink the window around its centre."""
-        if not e.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            return
-        self.scale_window(1.1 if e.angleDelta().y() > 0 else 1 / 1.1)
+        """Ctrl + scroll = grow/shrink the window. Plain scroll = scroll unsynced lyrics."""
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.scale_window(1.1 if e.angleDelta().y() > 0 else 1 / 1.1)
+        elif self.plain_text:
+            self._plain_scroll -= e.angleDelta().y() * 0.6
+            self._plain_manual_until = time.monotonic() + 6   # resume following after 6s
 
     def scale_window(self, f):
         g = self.geometry()
