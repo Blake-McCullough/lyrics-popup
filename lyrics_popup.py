@@ -19,6 +19,7 @@ Controls:
   + / -             lyrics late / early for this song (remembered), 0 resets
   Ctrl + / -        same, for every song (e.g. Bluetooth headphone delay)
   T                 toggle always on top
+  F11 / F           full screen (double-click works too; Esc leaves it)
   R                 re-fetch lyrics
   Space / ← / →     play-pause / previous / next
   . / ,             word-timed lyrics too early / too late (0.05s steps, all songs)
@@ -67,6 +68,7 @@ REPO_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = {
     "x": None, "y": None, "w": 640, "h": 400,
     "on_top": True, "bg_alpha": 215, "offset": 0.0,
+    "fullscreen": False,
     "auto_update_check": True,
     "netease": True,       # try NetEase word-by-word lyrics first
     "show_source": True,   # small "NetEase · word timing" label in the corner
@@ -1281,6 +1283,10 @@ class LyricsWindow(QWidget):
         self._apply_flags()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMinimumSize(280, 160)
+        self._fullscreen = False
+        self._normal_geom = None
+        self._last_mouse = time.monotonic()
+        self._cursor_hidden = False
         self.resize(cfg["w"], cfg["h"])
         if cfg["x"] is not None:
             self.move(cfg["x"], cfg["y"])
@@ -1560,10 +1566,15 @@ class LyricsWindow(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        u = self.ui()
+        self._autohide_cursor()
 
         # background: dark with a soft glow of the song's colour
         path = QPainterPath()
-        path.addRoundedRect(r, 18, 18)
+        if self._fullscreen:
+            path.addRect(QRectF(self.rect()))
+        else:
+            path.addRoundedRect(r, 18, 18)
         a = self.cfg["bg_alpha"]
         p.fillPath(path, QColor(12, 12, 16, a))
         glow = QRadialGradient(QPointF(r.width() * 0.8, r.height() * 1.1), max(r.width(), r.height()) * 0.9)
@@ -1574,24 +1585,27 @@ class LyricsWindow(QWidget):
         c2.setAlpha(0)
         glow.setColorAt(1, c2)
         p.fillPath(path, glow)
-        p.setPen(QColor(255, 255, 255, 26))
-        p.drawPath(path)
+        if not self._fullscreen:
+            p.setPen(QColor(255, 255, 255, 26))
+            p.drawPath(path)
         p.setClipPath(path)
 
         pos = self.current_position()
         line = self._line_at(pos)
         self._draw_header(p, faded=(line is not None and line.intro) or self.card is not None)
-        self._draw_grip(p)
+        if not self._fullscreen:
+            self._draw_grip(p)
         self._draw_controls(p)
         self._draw_update_bar(p)
 
-        reserve = 40 if self.cfg.get("controls") == "always" and self.state else 0
-        box = QRectF(30, 50, max(10, self.width() - 60), max(10, self.height() - 92 - reserve))
+        reserve = 40 * u if self.cfg.get("controls") == "always" and self.state else 0
+        mx, top, bottom = 30 * u, 50 * u, 42 * u
+        box = QRectF(mx, top, max(10, self.width() - 2 * mx), max(10, self.height() - top - bottom - reserve))
         if self.plain_text:
             self._draw_plain(p, box)
             return
         if self.card is not None:
-            card_box = box.adjusted(0, 0, 0, -70)
+            card_box = box.adjusted(0, 0, 0, -70 * u)
             self._draw_line(p, self.card, time.monotonic() - self.card_t0, card_box)
             self._draw_card_info(p, card_box)
             return
@@ -1622,23 +1636,25 @@ class LyricsWindow(QWidget):
 
     def _draw_controls(self, p):
         mode = self.cfg.get("controls", "hover")
-        show = self.state is not None and (mode == "always" or (mode == "hover" and self._mouse_inside()))
+        hovering = self._mouse_inside() and not (self._fullscreen and self._cursor_hidden)
+        show = self.state is not None and (mode == "always" or (mode == "hover" and hovering))
         self._ctrl_alpha += ((1.0 if show else 0.0) - self._ctrl_alpha) * 0.18
         if self._ctrl_alpha < 0.03:
             self.ctrl_buttons = {}
             return
         a = self._ctrl_alpha
-        cx, cy = self.width() / 2, self.height() - 28
+        u = self.ui()
+        cx, cy = self.width() / 2, self.height() - 28 * u
         self.ctrl_buttons = {
-            "previous": (QPointF(cx - 44, cy), 14),
-            "play-pause": (QPointF(cx, cy), 18),
-            "next": (QPointF(cx + 44, cy), 14),
+            "previous": (QPointF(cx - 44 * u, cy), 14 * u),
+            "play-pause": (QPointF(cx, cy), 18 * u),
+            "next": (QPointF(cx + 44 * u, cy), 14 * u),
         }
         p.save()
         p.setOpacity(a)
         # soft pill behind the buttons
         pill = QPainterPath()
-        pill.addRoundedRect(QRectF(cx - 74, cy - 22, 148, 44), 22, 22)
+        pill.addRoundedRect(QRectF(cx - 74 * u, cy - 22 * u, 148 * u, 44 * u), 22 * u, 22 * u)
         p.fillPath(pill, QColor(0, 0, 0, 110))
         mouse = QPointF(self.mapFromGlobal(QCursor.pos()))
         playing = self.state and self.state["status"] == "Playing"
@@ -1655,7 +1671,11 @@ class LyricsWindow(QWidget):
                     p.drawEllipse(c, r, r)
                 ink = QColor(255, 255, 255, 240 if hover else 190)
             p.setBrush(ink)
-            self._draw_icon(p, name, c, playing)
+            p.save()
+            p.translate(c)
+            p.scale(u, u)
+            self._draw_icon(p, name, QPointF(0, 0), playing)
+            p.restore()
         p.restore()
 
     @staticmethod
@@ -1728,7 +1748,7 @@ class LyricsWindow(QWidget):
         fm = QFontMetricsF(f)
         text = fm.elidedText(text, Qt.TextElideMode.ElideRight, self.width() - 80)
         w, h = fm.horizontalAdvance(text) + 28, 26
-        lift = 52 if self._ctrl_alpha > 0.05 else 0   # sit above the media buttons
+        lift = 52 * self.ui() if self._ctrl_alpha > 0.05 else 0   # sit above the media buttons
         r = QRectF((self.width() - w) / 2, self.height() - h - 10 - lift, w, h)
         bg = QColor(self.accent) if clickable else QColor(255, 255, 255, 40)
         if clickable:
@@ -1818,23 +1838,25 @@ class LyricsWindow(QWidget):
         if not st:
             return
         sans = self.fonts.family("sans")
+        u = self.ui()
+        y, x0 = 30 * u, 22 * u
         p.setOpacity(0.25 if faded else 0.85)
-        p.setFont(self.fonts.get(sans, 13, QFont.Weight.Bold))
+        p.setFont(self.fonts.get(sans, round(13 * u), QFont.Weight.Bold))
         p.setPen(QColor(255, 255, 255))
         fm = QFontMetricsF(p.font())
         title = fm.elidedText(st["title"], Qt.TextElideMode.ElideRight, self.width() * 0.6)
-        p.drawText(QPointF(22, 30), title)
-        x = 22 + fm.horizontalAdvance(title) + 10
-        p.setFont(self.fonts.get(sans, 13, QFont.Weight.Normal))
+        p.drawText(QPointF(x0, y), title)
+        x = x0 + fm.horizontalAdvance(title) + 10 * u
+        p.setFont(self.fonts.get(sans, round(13 * u), QFont.Weight.Normal))
         p.setPen(self.accent)
         fm2 = QFontMetricsF(p.font())
         artist = fm2.elidedText(st["artist"], Qt.TextElideMode.ElideRight, max(0, self.width() - x - 20))
-        p.drawText(QPointF(x, 30), artist)
+        p.drawText(QPointF(x, y), artist)
         if self.plain_text:
-            x2 = x + fm2.horizontalAdvance(artist) + 10
-            p.setFont(self.fonts.get(sans, 11, QFont.Weight.Normal))
+            x2 = x + fm2.horizontalAdvance(artist) + 10 * u
+            p.setFont(self.fonts.get(sans, round(11 * u), QFont.Weight.Normal))
             p.setPen(QColor(255, 255, 255, 120))
-            p.drawText(QPointF(x2, 30), "· no timing, scrolling with the song")
+            p.drawText(QPointF(x2, y), "· no timing, scrolling with the song")
         # bottom-left: where the lyrics came from (+ any timing adjustment)
         bits = []
         if self.cfg.get("show_source", True) and self.lyrics_source and not self.card:
@@ -1843,11 +1865,11 @@ class LyricsWindow(QWidget):
             bits.append(f"timing {self.total_offset():+.2f}s")
         if bits:
             p.setOpacity(0.85)
-            f = self.fonts.get(sans, 11, QFont.Weight.Normal)
+            f = self.fonts.get(sans, round(11 * u), QFont.Weight.Normal)
             p.setFont(f)
             p.setPen(QColor(255, 255, 255, 115))
-            room = self.width() / 2 - 74 - 30 if self._ctrl_alpha > 0.05 else self.width() - 60
-            p.drawText(QPointF(22, self.height() - 14),
+            room = self.width() / 2 - 104 * u if self._ctrl_alpha > 0.05 else self.width() - 60
+            p.drawText(QPointF(x0, self.height() - 14 * u),
                        QFontMetricsF(f).elidedText("  ·  ".join(bits), Qt.TextElideMode.ElideRight, max(40, room)))
         p.setOpacity(1)
 
@@ -1902,16 +1924,17 @@ class LyricsWindow(QWidget):
     def _draw_card_info(self, p, box):
         e = ease_out(clamp((time.monotonic() - self.card_t0 - 0.4) / 0.8))
         sans = self.fonts.family("sans")
+        u = self.ui()
         p.save()
         p.setOpacity(e)
-        p.setFont(self.fonts.get(sans, 16, QFont.Weight.Normal))
+        p.setFont(self.fonts.get(sans, round(16 * u), QFont.Weight.Normal))
         p.setPen(self.accent)
-        p.drawText(QRectF(box.x(), box.bottom() + 4, box.width(), 24),
+        p.drawText(QRectF(box.x(), box.bottom() + 4 * u, box.width(), 24 * u),
                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, self.state["artist"] if self.state else "")
         if self.message:
-            p.setFont(self.fonts.get(sans, 12, QFont.Weight.Normal))
+            p.setFont(self.fonts.get(sans, round(12 * u), QFont.Weight.Normal))
             p.setPen(QColor(255, 255, 255, 130))
-            p.drawText(QRectF(box.x(), box.bottom() + 28, box.width(), 20),
+            p.drawText(QRectF(box.x(), box.bottom() + 28 * u, box.width(), 20 * u),
                        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, self.message)
         p.restore()
 
@@ -1937,10 +1960,58 @@ class LyricsWindow(QWidget):
 
     # ---------- interaction ----------
     def _apply_flags(self):
-        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        flags = Qt.WindowType.FramelessWindowHint
+        if not getattr(self, "_fullscreen", False):
+            flags |= Qt.WindowType.Tool          # no taskbar entry for the little popup
         if self.cfg["on_top"]:
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
+
+    # ---------- full screen ----------
+    def ui(self):
+        """Size multiplier for small UI bits (title, buttons...): bigger on big screens."""
+        if not self._fullscreen:
+            return 1.0
+        return clamp(min(self.width(), self.height()) / 420, 1.0, 3.0)
+
+    def set_fullscreen(self, on):
+        if on == self._fullscreen and self.isVisible():
+            return
+        if on and not self._fullscreen:
+            self._normal_geom = self.geometry()
+        self._fullscreen = on
+        self.cfg["fullscreen"] = on
+        save_config(self.cfg)
+        self._apply_flags()
+        if on:
+            self.showFullScreen()
+        else:
+            self.showNormal()
+            if self._normal_geom is not None:
+                self.setGeometry(self._normal_geom)
+            self._show_cursor()
+        self._last_mouse = time.monotonic()
+
+    def toggle_fullscreen(self):
+        self.set_fullscreen(not self._fullscreen)
+
+    def _show_cursor(self):
+        if self._cursor_hidden:
+            self._cursor_hidden = False
+            self.unsetCursor()
+
+    def _autohide_cursor(self):
+        """In full screen, hide the mouse pointer after 3s without movement."""
+        if self._fullscreen and not self._cursor_hidden and time.monotonic() - self._last_mouse > 3:
+            self._cursor_hidden = True
+            self.setCursor(Qt.CursorShape.BlankCursor)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            for c, r in self.ctrl_buttons.values():
+                if (e.position() - c).manhattanLength() < r * 1.4:
+                    return                       # double-tapping a button isn't a toggle
+            self.toggle_fullscreen()
 
     def toggle_on_top(self):
         self.cfg["on_top"] = not self.cfg["on_top"]
@@ -2006,6 +2077,8 @@ class LyricsWindow(QWidget):
     GRIP = 22     # bottom-right corner handle size
 
     def _edges_at(self, pt):
+        if self._fullscreen:
+            return None
         x, y, W, H = pt.x(), pt.y(), self.width(), self.height()
         if x >= W - self.GRIP and y >= H - self.GRIP:
             return Qt.Edge.RightEdge | Qt.Edge.BottomEdge
@@ -2047,6 +2120,8 @@ class LyricsWindow(QWidget):
         if self.banner_rect and self.banner_rect.contains(e.position()):
             self.start_update()
             return
+        if self._fullscreen:
+            return
         edges = self._edges_at(e.position().toPoint())
         handle = self.windowHandle()
         if edges is not None:
@@ -2072,6 +2147,10 @@ class LyricsWindow(QWidget):
             self.setGeometry(g)
             return
         pt = e.position().toPoint()
+        self._last_mouse = time.monotonic()
+        if self._fullscreen:
+            self._show_cursor()
+            return
         self.setCursor(self._cursor_for(self._edges_at(pt)))
         self._hover_grip = pt.x() >= self.width() - self.GRIP and pt.y() >= self.height() - self.GRIP
 
@@ -2091,6 +2170,8 @@ class LyricsWindow(QWidget):
             self._plain_manual_until = time.monotonic() + 6   # resume following after 6s
 
     def scale_window(self, f):
+        if self._fullscreen:
+            return
         g = self.geometry()
         w = max(self.minimumWidth(), int(g.width() * f))
         h = max(self.minimumHeight(), int(g.height() * f))
@@ -2099,6 +2180,9 @@ class LyricsWindow(QWidget):
 
     def contextMenuEvent(self, e):
         m = QMenu(self)
+        full = QAction("Full screen   F11", m, checkable=True, checked=self._fullscreen)
+        full.triggered.connect(self.toggle_fullscreen)
+        m.addAction(full)
         on_top = QAction("Always on top", m, checkable=True, checked=self.cfg["on_top"])
         on_top.triggered.connect(self.toggle_on_top)
         m.addAction(on_top)
@@ -2176,8 +2260,12 @@ class LyricsWindow(QWidget):
 
     def keyPressEvent(self, e):
         k = e.key()
-        if k in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
+        if k == Qt.Key.Key_Escape and self._fullscreen:
+            self.set_fullscreen(False)          # Esc leaves full screen first
+        elif k in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
             self.close()
+        elif k in (Qt.Key.Key_F11, Qt.Key.Key_F):
+            self.toggle_fullscreen()
         elif k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal, Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
             ctrl = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
             delta = 0.25 if k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal) else -0.25
@@ -2211,7 +2299,7 @@ class LyricsWindow(QWidget):
             self.scale_window(1 / 1.1)
 
     def closeEvent(self, e):
-        g = self.geometry()
+        g = self._normal_geom if (self._fullscreen and self._normal_geom is not None) else self.geometry()
         self.cfg.update(x=g.x(), y=g.y(), w=g.width(), h=g.height())
         save_config(self.cfg)
         e.accept()
@@ -2222,6 +2310,8 @@ def main():
     ap = argparse.ArgumentParser(description="Floating kinetic-lyrics window for MPRIS players.")
     ap.add_argument("--player", help="only follow this player (see `playerctl -l`), e.g. spotify")
     ap.add_argument("--wayland", action="store_true", help="run natively on Wayland instead of XWayland")
+    ap.add_argument("--fullscreen", action="store_true", help="start in full screen (e.g. for a lyric speaker box)")
+    ap.add_argument("--windowed", action="store_true", help="start as a window even if full screen was used last time")
     ap.add_argument("--update", action="store_true", help="pull the latest version from GitHub and exit")
     ap.add_argument("--version", action="store_true", help="print the installed version and exit")
     ap.add_argument("--check", nargs="?", const="", metavar='"ARTIST - TITLE"',
@@ -2258,8 +2348,13 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setDesktopFileName(APP)
-    w = LyricsWindow(load_config(), args.player)
-    w.show()
+    cfg = load_config()
+    w = LyricsWindow(cfg, args.player)
+    if args.fullscreen or (cfg.get("fullscreen") and not args.windowed):
+        w.set_fullscreen(True)
+    else:
+        w._fullscreen = True          # so set_fullscreen(False) runs and shows it as a window
+        w.set_fullscreen(False)
     sys.exit(app.exec())
 
 

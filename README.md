@@ -51,6 +51,7 @@ On other distros, install PyQt6 and playerctl with your package manager.
 | Action | How |
 | --- | --- |
 | Move | Drag anywhere |
+| Full screen | `F11` or `F`, double-click, or right-click → Full screen (`Esc` leaves it). Start in it with `--fullscreen` |
 | Resize | Drag any edge or corner, or the grip in the bottom-right |
 | Bigger / smaller | `Ctrl` + scroll, or `[` / `]` |
 | Lyrics late / early for this song | `+` / `-` (0.25 s steps, remembered per song), `0` to reset |
