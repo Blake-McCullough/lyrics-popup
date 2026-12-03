@@ -27,6 +27,7 @@ Controls:
 """
 import argparse
 import concurrent.futures
+import difflib
 import hashlib
 import json
 import math
@@ -461,23 +462,48 @@ def _line_key(text):
     return re.sub(r"[^\w]", "", text.lower())
 
 
-def align_offset(lines, ref):
+def _similarity(a, b):
+    """0..1: how alike two line keys are (spelling, 'oh'/'ohh', split lines...)."""
+    if a == b:
+        return 1.0
+    if min(len(a), len(b)) >= 8 and (a.startswith(b) or b.startswith(a)):
+        return 0.95                     # one site split the line in two
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def align_offset(lines, ref, diag=None):
     """Compare when the same lines start in two lyric versions.
-    Returns (shift to add to `lines`, matched line count); shift is None if they don't agree."""
+    Returns (shift to add to `lines`, matched line count); shift is None if they don't agree.
+    `diag` (a dict) gets filled with numbers for --check."""
     ref = [(t, _line_key(x)) for t, x, *_ in ref if _line_key(x)]
     mine = [(t, _line_key(x)) for t, x, *_ in lines if _line_key(x)]
-    diffs, j = [], 0
+    diffs, sims, j = [], [], 0
     for t, k in mine:
-        for jj in range(j, min(j + 8, len(ref))):
-            if ref[jj][1] == k:
-                diffs.append(ref[jj][0] - t)
-                j = jj + 1
+        # Before the first match search everything; after it, look a good way ahead
+        window = range(j, len(ref)) if not diffs else range(j, min(j + 25, len(ref)))
+        best, best_jj = 0.0, None
+        for jj in window:
+            sim = _similarity(ref[jj][1], k)
+            if sim >= 0.85:             # good match: take the nearest one
+                best, best_jj = sim, jj
                 break
+            if sim > best:
+                best, best_jj = sim, jj
+        sims.append(best)
+        if best_jj is not None and best >= 0.75:
+            diffs.append(ref[best_jj][0] - t)
+            j = best_jj + 1
+    if diag is not None:
+        diag.update(mine=len(mine), ref=len(ref), matched=len(diffs),
+                    first_mine=mine[0][0] if mine else None, first_ref=ref[0][0] if ref else None,
+                    avg_sim=(sum(sims) / len(sims)) if sims else 0.0)
     if len(diffs) < max(3, 0.3 * len(mine)):
         return None, len(diffs)
     diffs.sort()
     med = diffs[len(diffs) // 2]
     spread = sorted(abs(d - med) for d in diffs)[len(diffs) // 2]
+    if diag is not None:
+        diag.update(shift=med, spread=spread)
     if spread > 0.4:
         return None, len(diffs)          # lines don't move together: a different edit
     return med, len(diffs)
@@ -492,7 +518,9 @@ def ne_choose(cands, ref, explain=None):
         lines = parse_yrc(c["yrc"]) if c.get("yrc") else parse_lrc(c["lrc"])
         kind = "word" if c.get("yrc") else "line"
         if ref:
-            shift, n = align_offset(lines, ref)
+            diag = {}
+            shift, n = align_offset(lines, ref, diag)
+            c["diag"] = diag
             if shift is not None:
                 note = f"{n} lines line up with lrclib" + (
                     f" after shifting {shift:+.1f}s" if abs(shift) >= 0.05 else "")
@@ -585,6 +613,14 @@ def check_song(artist, title, length=0):
             print(f"              {'✓ use' if ok else '✗ skip'} {c['song'].get('name')} "
                   f"({_fmt_time((c['song'].get('duration') or c['song'].get('dt') or 0) / 1000)}, "
                   f"{kind} timing): {note}")
+            d = c.get("diag")
+            if d:
+                extra = ""
+                if "spread" in d:
+                    extra = f", lines {d['shift']:+.1f}s apart give or take {d['spread']:.1f}s"
+                print(f"                (NetEase {d['mine']} lines from {_fmt_time(d['first_mine'] or 0)}, "
+                      f"lrclib {d['ref']} lines from {_fmt_time(d['first_ref'] or 0)}, "
+                      f"{d['matched']} matched, text similarity {d['avg_sim']:.0%}{extra})")
         if got:
             print("          checking timing against lrclib:")
         chosen = ne_choose(got, ref, explain)
