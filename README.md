@@ -20,6 +20,7 @@ the pace of the song.
 - **Title card** before the first lyric, and breathing dots during instrumental breaks
 - **Frameless window.** You can resize it to any shape, from a thin bar to a tall panel, and the layout adapts. Position and size are remembered
 - **Media controls** (optional): previous, play/pause and next buttons at the bottom. By default they show when you hover over the window, and right-click → Media controls switches them to always showing or hidden
+- **Shows the lyrics source** in the corner (e.g. *NetEase · word timing*, *lrclib · line timing*). Right-click → *Show lyrics source* turns it off
 - **Falls back** to scrollable plain lyrics when no synced version exists
 
 ![Bar layout](docs/bar.png)

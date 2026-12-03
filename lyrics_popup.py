@@ -69,6 +69,7 @@ DEFAULT_CONFIG = {
     "on_top": True, "bg_alpha": 215, "offset": 0.0,
     "auto_update_check": True,
     "netease": True,       # try NetEase word-by-word lyrics first
+    "show_source": True,   # small "NetEase · word timing" label in the corner
     "word_delay": 0.2,     # seconds to delay exact word timing (sound takes a moment to reach you)
     "controls": "hover",   # media buttons: "hover", "always" or "off"
     "accent": "auto",   # or a colour like "#7dd3fc"
@@ -812,6 +813,14 @@ def apply_update():
 def restart_app():
     script = str(Path(__file__).resolve())
     os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+
+
+SOURCE_LABELS = {
+    "NetEase (word timing)": "NetEase · word timing",
+    "NetEase": "NetEase · line timing",
+    "lrclib": "lrclib · line timing",
+    "lrclib (no timing)": "lrclib · no timing",
+}
 
 
 # --------------------------------------------------------------------------
@@ -1573,6 +1582,10 @@ class LyricsWindow(QWidget):
             new = "Paused" if st["status"] == "Playing" else "Playing"
             self.state = dict(st, status=new, position=pos, stamp=now, reported=-1)
 
+    def toggle_show_source(self):
+        self.cfg["show_source"] = not self.cfg.get("show_source", True)
+        save_config(self.cfg)
+
     def set_controls(self, mode):
         self.cfg["controls"] = mode
         save_config(self.cfg)
@@ -1703,10 +1716,20 @@ class LyricsWindow(QWidget):
             p.setFont(self.fonts.get(sans, 11, QFont.Weight.Normal))
             p.setPen(QColor(255, 255, 255, 120))
             p.drawText(QPointF(x2, 30), "· no timing, scrolling with the song")
+        # bottom-left: where the lyrics came from (+ any timing adjustment)
+        bits = []
+        if self.cfg.get("show_source", True) and self.lyrics_source and not self.card:
+            bits.append(SOURCE_LABELS.get(self.lyrics_source, self.lyrics_source))
         if abs(self.total_offset()) > 1e-6:
-            p.setFont(self.fonts.get(sans, 11, QFont.Weight.Normal))
-            p.setPen(QColor(255, 255, 255, 110))
-            p.drawText(QPointF(22, self.height() - 14), f"timing {self.total_offset():+.2f}s")
+            bits.append(f"timing {self.total_offset():+.2f}s")
+        if bits:
+            p.setOpacity(0.85)
+            f = self.fonts.get(sans, 11, QFont.Weight.Normal)
+            p.setFont(f)
+            p.setPen(QColor(255, 255, 255, 115))
+            room = self.width() / 2 - 74 - 30 if self._ctrl_alpha > 0.05 else self.width() - 60
+            p.drawText(QPointF(22, self.height() - 14),
+                       QFontMetricsF(f).elidedText("  ·  ".join(bits), Qt.TextElideMode.ElideRight, max(40, room)))
         p.setOpacity(1)
 
     def _draw_line(self, p, line, pos, box):
@@ -1954,6 +1977,9 @@ class LyricsWindow(QWidget):
         on_top.triggered.connect(self.toggle_on_top)
         m.addAction(on_top)
         m.addSeparator()
+        src = QAction("Show lyrics source", m, checkable=True, checked=self.cfg.get("show_source", True))
+        src.triggered.connect(self.toggle_show_source)
+        m.addAction(src)
         ctl = m.addMenu("Media controls")
         for label, mode in (("Show on hover", "hover"), ("Always show", "always"), ("Hide", "off")):
             act = QAction(label, ctl, checkable=True, checked=self.cfg.get("controls", "hover") == mode)
