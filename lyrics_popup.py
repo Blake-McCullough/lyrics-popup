@@ -207,7 +207,7 @@ def fetch_lyrics(artist, title, album, length, use_cache=True, use_netease=True)
     Returns {"yrc", "synced", "plain", "instrumental", "source", "shift"} or None.
     """
     suffix = "" if use_netease else "-lrclib"
-    cache_file = CACHE_DIR / f"{track_key(artist, title)}-v5{suffix}.json"
+    cache_file = CACHE_DIR / f"{track_key(artist, title)}-v6{suffix}.json"
     if use_cache and cache_file.exists():
         try:
             return json.loads(cache_file.read_text())
@@ -396,6 +396,7 @@ def _ne_songs(query):
 
 NE_LENGTH_SLACK = 15     # NetEase copies are often a few seconds longer/shorter
 NE_MAX_CANDIDATES = 2
+NE_MIN_SHIFT = 0.75      # smaller differences are lrclib's hand-timing, not a different intro
 # Words that mean "a different recording". Skipped unless your song has them too.
 NE_VARIANTS = ("instrumental", "karaoke", "acoustic", "live", "remix", "cover", "piano",
                "orchestra", "philharmonic", "symphon", "sped up", "slowed", "nightcore",
@@ -534,8 +535,12 @@ def ne_choose(cands, ref, explain=None):
             shift, n = align_offset(lines, ref, diag)
             c["diag"] = diag
             if shift is not None:
-                note = f"{n} lines line up with lrclib" + (
-                    f" after shifting {shift:+.1f}s" if abs(shift) >= 0.05 else "")
+                if abs(shift) < NE_MIN_SHIFT:
+                    # NetEase's word timing is the precise one: don't copy lrclib's small error
+                    note = f"{n} lines line up with lrclib (within {abs(shift):.1f}s, no shift needed)"
+                    shift = 0.0
+                else:
+                    note = f"{n} lines line up with lrclib after shifting {shift:+.1f}s (different intro)"
                 pick = dict(c, shift=round(shift, 3), note=note)
             elif c["diff"] <= 3:
                 note = f"length matches (only {n} lines could be compared)"
@@ -641,6 +646,14 @@ def check_song(artist, title, length=0):
         chosen = ne_choose(got, ref, explain)
         ne_word = bool(chosen and chosen.get("yrc"))
         ne_line = bool(chosen and chosen.get("lrc"))
+        if ne_word:
+            cfg = load_config()
+            audio = (sec or 0.0) if cfg.get("auto_latency", True) else 0.0
+            fine = cfg.get("word_adjust", 0.0)
+            shift = chosen.get("shift") or 0.0
+            total = audio + fine + shift
+            print(f"          words will show {total:.2f}s after the player's position "
+                  f"(audio delay {audio:.2f}s + fine-tune {fine:+.2f}s + version shift {shift:+.2f}s)")
     print()
 
     # --- lrclib
@@ -845,7 +858,9 @@ def output_delay(sink):
         return None, "no audio output found"
     props = sink.get("properties") or {}
     lat = sink.get("latency") or {}
-    reported = max(lat.get("actual") or 0, lat.get("configured") or 0) / 1e6
+    actual, configured = (lat.get("actual") or 0) / 1e6, (lat.get("configured") or 0) / 1e6
+    # "configured" is often just a requested buffer size, so only lean on it a little
+    reported = actual if actual > 0 else min(configured, 0.1)
     name = sink.get("name", "")
     desc = sink.get("description") or props.get("device.description") or name
     bluetooth = name.startswith("bluez") or props.get("device.api") == "bluez5" or props.get("device.bus") == "bluetooth"
