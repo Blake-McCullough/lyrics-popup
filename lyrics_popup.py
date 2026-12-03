@@ -1080,7 +1080,7 @@ class Line:
             self.end = min(next_start, last + GAP_SECONDS)
         else:
             # guess when the last word finishes, then hide shortly after
-            sung = max(0.4, syllables(words[-1]) * 0.28) if words else 0.4
+            sung = max(0.6, syllables(words[-1]) * 0.35) if words else 0.6   # err on the long side
             end = last + sung + HOLD_SECONDS
             self.end = next_start if next_start - end < NO_FLICKER else min(next_start, end)
         self.exit_start = max(last + 0.25, self.end - EXIT_SECONDS)
