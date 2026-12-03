@@ -715,10 +715,13 @@ def parse_yrc(text):
         start, dur = int(m.group(1)) / 1000, int(m.group(2)) / 1000
         parts = YRC_WORD.split(m.group(3))   # [before, start, dur, text, start, dur, text, ...]
         words, times, cur, cur_t = [], [], "", 0.0
+        sung_until = 0.0               # when the last word actually finishes
         for k in range(1, len(parts) - 2, 3):
             t0, d, piece = int(parts[k]) / 1000, int(parts[k + 1]) / 1000, parts[k + 2]
             if t0 < start - 1.0 and t0 <= dur + 1.0:
                 t0 += start            # some lyrics give word times relative to their line
+            if piece.strip():
+                sung_until = max(sung_until, t0 + d)
             n = max(1, len(piece))
             for i, ch in enumerate(piece):
                 if ch.isspace():
@@ -740,7 +743,9 @@ def parse_yrc(text):
         line = " ".join(words)
         if not words or CREDIT.match(line):
             continue
-        entries.append((start, start + dur, line, times))
+        # the line's own duration can run on well past the singing; trust the words
+        end = sung_until if start < sung_until <= start + dur + 1.0 else start + dur
+        entries.append((start, end, line, times))
 
     entries.sort(key=lambda e: e[0])
     out = []
@@ -1670,7 +1675,7 @@ class LyricsWindow(QWidget):
             if line.intro and self.state:
                 self._draw_intro_artist(p, line, pos, box)
         elif self.lines:
-            self._draw_dots(p, box)
+            pass                      # between lines: show nothing until the next one
         elif self.message:
             f = self.fonts.get(self.fonts.family("sans"), 20, QFont.Weight.Medium)
             p.setFont(f)
@@ -2057,17 +2062,6 @@ class LyricsWindow(QWidget):
         p.drawText(QRectF(box.x(), box.bottom() - 4, box.width(), 30),
                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, self.state["artist"])
         p.setOpacity(1)
-
-    def _draw_dots(self, p, box):
-        now = time.monotonic()
-        p.setPen(Qt.PenStyle.NoPen)
-        for k in range(3):
-            v = (math.sin(now * 2.4 - k * 0.7) + 1) / 2
-            c = QColor(self.accent)
-            c.setAlpha(int(60 + 150 * v))
-            p.setBrush(c)
-            rad = 4 + 2.5 * v
-            p.drawEllipse(QPointF(box.center().x() + (k - 1) * 22, box.center().y()), rad, rad)
 
     # ---------- interaction ----------
     def _apply_flags(self):
