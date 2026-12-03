@@ -23,6 +23,7 @@ Controls:
   R                 re-fetch lyrics
   Space / ← / →     play-pause / previous / next
   . / ,             word-timed lyrics too early / too late (0.05s steps, all songs)
+  D                 show timing numbers (for troubleshooting)
   W                 word by word / whole line at once
   U                 check for updates / install the waiting update
   Esc / Q           quit
@@ -716,6 +717,8 @@ def parse_yrc(text):
         words, times, cur, cur_t = [], [], "", 0.0
         for k in range(1, len(parts) - 2, 3):
             t0, d, piece = int(parts[k]) / 1000, int(parts[k + 1]) / 1000, parts[k + 2]
+            if t0 < start - 1.0 and t0 <= dur + 1.0:
+                t0 += start            # some lyrics give word times relative to their line
             n = max(1, len(piece))
             for i, ch in enumerate(piece):
                 if ch.isspace():
@@ -744,8 +747,8 @@ def parse_yrc(text):
     for k, (start, end, line, times) in enumerate(entries):
         out.append((start, line, times))
         nxt = entries[k + 1][0] if k + 1 < len(entries) else end + 10
-        if nxt - end > 2.0:
-            out.append((end + 0.6, "", None))   # clear the screen during breaks
+        if nxt - (end + HOLD_SECONDS) > NO_FLICKER:
+            out.append((end + HOLD_SECONDS, "", None))   # singing stopped: clear the line
     return out
 
 
@@ -969,6 +972,8 @@ FONT_CHOICES = {
 }
 
 GAP_SECONDS = 7.0       # a line stays up at most this long after its last word
+HOLD_SECONDS = 1.0      # when the singing stops, hide the line this long after the last word
+NO_FLICKER = 0.6        # ...unless the next line is about to start anyway
 EXIT_SECONDS = 0.3      # fade-out time before the next line
 
 
@@ -1048,8 +1053,12 @@ class Line:
         self.words = [(w, word_weight(w, i, n, rnd)) for i, w in enumerate(words)]
 
         dur = max(0.4, next_start - start)
-        if word_times and len(word_times) == n:
-            # Enhanced LRC: every word has its own timestamp
+        if word_times and len(word_times) == n and not all(
+                t is None or start - 1.0 <= t <= next_start + 2.0 for t in word_times):
+            word_times = None          # times that don't fit this line: estimate instead
+        self.exact = bool(word_times and len(word_times) == n)
+        if self.exact:
+            # Every word has its own timestamp
             self.reveals = [start if t is None else t for t in word_times]
         elif whole or intro:
             # Whole line at once (a quick ripple so it still animates)
@@ -1066,7 +1075,14 @@ class Line:
                 self.reveals.append(start + span * acc / total)
                 acc += ln
         last = self.reveals[-1] if self.reveals else start
-        self.end = min(next_start, last + GAP_SECONDS)
+        if self.exact or intro or whole:
+            # word-timed lyrics mark the end of the singing themselves
+            self.end = min(next_start, last + GAP_SECONDS)
+        else:
+            # guess when the last word finishes, then hide shortly after
+            sung = max(0.4, syllables(words[-1]) * 0.28) if words else 0.4
+            end = last + sung + HOLD_SECONDS
+            self.end = next_start if next_start - end < NO_FLICKER else min(next_start, end)
         self.exit_start = max(last + 0.25, self.end - EXIT_SECONDS)
 
         # Fast lines get punchy motion, slow lines get calm motion
@@ -1105,6 +1121,15 @@ class Line:
         if rnd.random() < 0.7:  # zig-zag: alternate directions row to row
             sign = 1 if self.row_angles[0] > 0 else -1
             self.row_angles = [abs(a) * sign * (-1) ** k for k, a in enumerate(self.row_angles)]
+        # Sometimes give individual words a slight angle (and a little bob up or
+        # down) so lines don't always read perfectly flat left to right
+        self.word_tilts = [0.0] * n
+        self.word_bob = [0.0] * n
+        if not intro and n >= 2 and rnd.random() < 0.55:
+            for i in range(n):
+                if rnd.random() < 0.7:
+                    self.word_tilts[i] = rnd.choice([-1, 1]) * rnd.uniform(2.5, 8.0)
+                    self.word_bob[i] = rnd.uniform(-0.07, 0.07)
         self._layout_key = None
         self.placed = []
 
@@ -1175,6 +1200,11 @@ class Line:
         else:
             placed = self._place_rows(all_idx, m, W, H)
 
+        for d in placed:
+            i = d["i"]
+            if d["row"] != -1 and self.word_tilts[i]:       # not the sideways word
+                d["rot"] += self.word_tilts[i]
+                d["cy"] += self.word_bob[i] * (d["asc"] + d["desc"]) * d["s"]
         self.placed = placed
         return placed
 
@@ -1618,6 +1648,8 @@ class LyricsWindow(QWidget):
             self._draw_grip(p)
         self._draw_controls(p)
         self._draw_update_bar(p)
+        if getattr(self, "_debug", False):
+            self._draw_debug(p, pos)
 
         reserve = 40 * u if self.cfg.get("controls") == "always" and self.state else 0
         mx, top, bottom = 30 * u, 50 * u, 42 * u
@@ -1841,6 +1873,34 @@ class LyricsWindow(QWidget):
             self.start_update_check(manual=False)
         else:
             self.update_timer.stop()
+
+    def _draw_debug(self, p, pos):
+        """Timing numbers (never lyrics) for troubleshooting. Toggle with D."""
+        st = self.state or {}
+        k = bisect_right(self.starts, pos) - 1 if self.lines else -1
+        cur = self.lines[k] if 0 <= k < len(self.lines) else None
+        nxt = self.lines[k + 1].start if 0 <= k + 1 < len(self.lines) else None
+        rows = [
+            f"player {st.get('status', '-')}  reported {st.get('reported', st.get('position', 0)):.2f}s  "
+            f"clock {pos:.2f}s",
+            f"audio delay {self.audio_latency:.2f}s ({self.audio_output})  offsets {self.total_offset():+.2f}s  "
+            f"word fine-tune {self.cfg.get('word_adjust', 0.1):+.2f}s",
+            f"source {self.lyrics_source or '-'}  word-timed {self.word_timed}  lines {len(self.lines)}  "
+            f"first {self.starts[0]:.2f}s" if self.lines else "no timed lines",
+        ]
+        if cur:
+            rows.append(f"line #{k}: start {cur.start:.2f}  words {cur.reveals[0]:.2f}..{cur.reveals[-1]:.2f}  "
+                        f"end {cur.end:.2f}  exact {cur.exact}  next {nxt if nxt is None else round(nxt, 2)}  "
+                        f"{'SHOWING' if pos < cur.end else 'hidden (between lines)'}")
+        p.save()
+        f = self.fonts.get(self.fonts.family("sans"), 12, QFont.Weight.Normal)
+        p.setFont(f)
+        h = 18 * len(rows) + 12
+        p.fillRect(QRectF(10, 44, self.width() - 20, h), QColor(0, 0, 0, 190))
+        p.setPen(QColor(120, 255, 160))
+        for i, row in enumerate(rows):
+            p.drawText(QPointF(18, 62 + 18 * i), row)
+        p.restore()
 
     def _paint_black_glass(self, p, path, r):
         """Solid black, with soft light shades of the song's colour, like tinted glass."""
@@ -2410,6 +2470,8 @@ class LyricsWindow(QWidget):
             self.nudge_word_delay(0.05)
         elif k == Qt.Key.Key_Comma:
             self.nudge_word_delay(-0.05)
+        elif k == Qt.Key.Key_D:
+            self._debug = not getattr(self, "_debug", False)
         elif k == Qt.Key.Key_W:
             self.toggle_whole_lines()
         elif k == Qt.Key.Key_U:
