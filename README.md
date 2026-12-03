@@ -22,6 +22,7 @@ the pace of the song.
 - **Media controls** (optional): previous, play/pause and next buttons at the bottom. By default they show when you hover over the window, and right-click → Media controls switches them to always showing or hidden
 - **Shows the lyrics source** in the corner (e.g. *NetEase · word timing*, *lrclib · line timing*). Right-click → *Show lyrics source* turns it off
 - **Measures your audio delay.** It reads from PipeWire/PulseAudio how long sound takes to reach your speakers or headphones (Bluetooth included) and shifts the lyrics to match. It re-checks every few seconds, so switching outputs just works
+- **Frosted glass** (optional): right-click → Background → *Frosted glass* blurs what's behind the window on KDE Plasma (needs `xorg-xprop`). Pair it with *Glassy* or *Very see-through*
 - **Falls back** to scrollable plain lyrics when no synced version exists
 
 ![Bar layout](docs/bar.png)

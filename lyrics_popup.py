@@ -36,6 +36,7 @@ import math
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -69,6 +70,7 @@ DEFAULT_CONFIG = {
     "x": None, "y": None, "w": 640, "h": 400,
     "on_top": True, "bg_alpha": 215, "offset": 0.0,
     "fullscreen": False,
+    "blur": False,         # frosted glass: blur whatever is behind the window (KDE)
     "auto_update_check": True,
     "netease": True,       # try NetEase word-by-word lyrics first
     "show_source": True,   # small "NetEase · word timing" label in the corner
@@ -1978,7 +1980,7 @@ class LyricsWindow(QWidget):
         flags = Qt.WindowType.FramelessWindowHint
         if not getattr(self, "_fullscreen", False):
             flags |= Qt.WindowType.Tool          # no taskbar entry for the little popup
-        if self.cfg["on_top"]:
+        if self.cfg["on_top"] or getattr(self, "_fullscreen", False):
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
 
@@ -1999,13 +2001,20 @@ class LyricsWindow(QWidget):
         save_config(self.cfg)
         self._apply_flags()
         if on:
-            self.showFullScreen()
+            # A borderless window covering the screen rather than "real" full screen:
+            # KDE turns off see-through effects for real full-screen windows, which
+            # made the background black.
+            screen = self.screen() or QApplication.primaryScreen()
+            self.setGeometry(screen.geometry())
+            self.show()
+            self.raise_()
         else:
-            self.showNormal()
             if self._normal_geom is not None:
                 self.setGeometry(self._normal_geom)
+            self.show()
             self._show_cursor()
         self._last_mouse = time.monotonic()
+        self.schedule_blur()
 
     def toggle_fullscreen(self):
         self.set_fullscreen(not self._fullscreen)
@@ -2032,6 +2041,7 @@ class LyricsWindow(QWidget):
         self.cfg["on_top"] = not self.cfg["on_top"]
         self._apply_flags()
         self.show()
+        self.schedule_blur()
 
     def nudge(self, delta):
         """Shift timing for this song (remembered next time it plays)."""
@@ -2086,6 +2096,60 @@ class LyricsWindow(QWidget):
 
     def set_alpha(self, a):
         self.cfg["bg_alpha"] = a
+        save_config(self.cfg)
+
+    # ---------- frosted glass (KDE blur behind the window) ----------
+    def toggle_blur(self):
+        self.cfg["blur"] = not self.cfg.get("blur", False)
+        save_config(self.cfg)
+        if self.cfg["blur"] and not shutil.which("xprop"):
+            self.show_toast("Frosted glass needs xprop: sudo pacman -S xorg-xprop", 8)
+        elif self.cfg["blur"] and self.cfg["bg_alpha"] >= 245:
+            self.show_toast("Frosted glass on: pick a see-through background to see it", 4)
+        self.schedule_blur()
+
+    def schedule_blur(self):
+        if not hasattr(self, "_blur_timer"):
+            self._blur_timer = QTimer(self, singleShot=True, interval=250, timeout=self.apply_blur)
+        self._blur_timer.start()
+
+    def _blur_rects(self):
+        """The window shape as rectangles: rounded corners are built from thin rows."""
+        W, H = self.width(), self.height()
+        if self._fullscreen:
+            return [(0, 0, W, H)]
+        r = 18
+        rects = []
+        for y in range(r):
+            inset = r - int(math.sqrt(max(0, r * r - (r - y - 0.5) ** 2)))
+            rects.append((inset, y, W - 2 * inset, 1))
+            rects.append((inset, H - 1 - y, W - 2 * inset, 1))
+        rects.append((0, r, W, H - 2 * r))
+        return rects
+
+    def apply_blur(self):
+        """Ask KWin to blur what's behind the window (works on KDE, X11 and XWayland)."""
+        if QApplication.platformName() != "xcb" or not shutil.which("xprop"):
+            return
+        wid = str(int(self.winId()))
+        if self.cfg.get("blur", False):
+            values = ",".join(str(v) for rect in self._blur_rects() for v in rect)
+            cmd = ["xprop", "-id", wid, "-f", "_KDE_NET_WM_BLUR_BEHIND_REGION", "32c",
+                   "-set", "_KDE_NET_WM_BLUR_BEHIND_REGION", values]
+        else:
+            cmd = ["xprop", "-id", wid, "-remove", "_KDE_NET_WM_BLUR_BEHIND_REGION"]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.schedule_blur()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.schedule_blur()
 
     # ---------- moving & resizing ----------
     EDGE = 8      # px from the border that counts as an edge
@@ -2253,6 +2317,11 @@ class LyricsWindow(QWidget):
             act = QAction(name, sub, checkable=True, checked=self.cfg["bg_alpha"] == a)
             act.triggered.connect(lambda _, a=a: self.set_alpha(a))
             sub.addAction(act)
+        sub.addSeparator()
+        blur = QAction("Frosted glass (blur what's behind)", sub, checkable=True,
+                       checked=self.cfg.get("blur", False))
+        blur.triggered.connect(self.toggle_blur)
+        sub.addAction(blur)
         m.addSeparator()
         upd = m.addMenu("Updates")
         if self.updates_waiting:

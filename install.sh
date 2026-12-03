@@ -21,7 +21,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
 fi
 
 if command -v pacman >/dev/null; then
-    sudo pacman -S --needed --noconfirm python-pyqt6 playerctl git
+    sudo pacman -S --needed --noconfirm python-pyqt6 playerctl git xorg-xprop
 else
     echo "Not an Arch-based system: make sure PyQt6, playerctl and git are installed."
 fi
