@@ -23,6 +23,7 @@ Controls:
   R                 re-fetch lyrics
   Space / ← / →     play-pause / previous / next
   . / ,             word-timed lyrics too early / too late (0.05s steps, all songs)
+  (right-click)     Start when I log in: on/off   (or: lyrics-popup --autostart on|off)
   D                 show timing numbers (for troubleshooting)
   W                 word by word / whole line at once
   U                 check for updates / install the waiting update
@@ -56,6 +57,7 @@ if "--wayland" not in sys.argv:
 from PyQt6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QAction, QColor, QCursor, QFont, QFontDatabase, QFontMetricsF,
                          QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient)
+from PyQt6.QtGui import QSessionManager
 from PyQt6.QtWidgets import QApplication, QMenu, QWidget
 
 APP = "lyrics-popup"
@@ -891,6 +893,36 @@ def detect_audio_latency():
     except (OSError, subprocess.TimeoutExpired):
         default = ""
     return output_delay(pick_output(_list_sinks(), default))
+
+
+# --------------------------------------------------------------------------
+# Start on login (autostart entry)
+# --------------------------------------------------------------------------
+AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart" / f"{APP}.desktop"
+
+
+def autostart_enabled():
+    try:
+        text = AUTOSTART_FILE.read_text()
+    except OSError:
+        return False
+    return not re.search(r"^\s*(Hidden\s*=\s*true|X-GNOME-Autostart-enabled\s*=\s*false)", text, re.M | re.I)
+
+
+def set_autostart(on):
+    """Create or remove ~/.config/autostart/lyrics-popup.desktop."""
+    if not on:
+        try:
+            AUTOSTART_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    launcher = shutil.which("lyrics-popup") or f"{sys.executable} {Path(__file__).resolve()}"
+    AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+    AUTOSTART_FILE.write_text(
+        "[Desktop Entry]\nType=Application\nName=Lyrics Popup\n"
+        "Comment=Floating kinetic lyrics for whatever is playing\n"
+        f"Exec={launcher}\nIcon=audio-x-generic\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")
 
 
 # --------------------------------------------------------------------------
@@ -1791,6 +1823,15 @@ class LyricsWindow(QWidget):
         self.cfg["show_source"] = not self.cfg.get("show_source", True)
         save_config(self.cfg)
 
+    def toggle_autostart(self):
+        on = not autostart_enabled()
+        try:
+            set_autostart(on)
+        except OSError as e:
+            self.show_toast(f"Couldn't change start-up setting: {e}", 6)
+            return
+        self.show_toast("Will start when you log in" if on else "Won't start when you log in", 2)
+
     def set_controls(self, mode):
         self.cfg["controls"] = mode
         save_config(self.cfg)
@@ -2365,6 +2406,9 @@ class LyricsWindow(QWidget):
         on_top.triggered.connect(self.toggle_on_top)
         m.addAction(on_top)
         m.addSeparator()
+        boot = QAction("Start when I log in", m, checkable=True, checked=autostart_enabled())
+        boot.triggered.connect(self.toggle_autostart)
+        m.addAction(boot)
         src = QAction("Show lyrics source", m, checkable=True, checked=self.cfg.get("show_source", True))
         src.triggered.connect(self.toggle_show_source)
         m.addAction(src)
@@ -2501,12 +2545,18 @@ def main():
     ap.add_argument("--wayland", action="store_true", help="run natively on Wayland instead of XWayland")
     ap.add_argument("--fullscreen", action="store_true", help="start in full screen (e.g. for a lyric speaker box)")
     ap.add_argument("--windowed", action="store_true", help="start as a window even if full screen was used last time")
+    ap.add_argument("--autostart", choices=["on", "off"], help="turn starting when you log in on or off, then exit")
     ap.add_argument("--update", action="store_true", help="pull the latest version from GitHub and exit")
     ap.add_argument("--version", action="store_true", help="print the installed version and exit")
     ap.add_argument("--check", nargs="?", const="", metavar='"ARTIST - TITLE"',
                     help="show what NetEase and lrclib have for the playing song (or the one given) and exit")
     args = ap.parse_args()
 
+    if args.autostart:
+        set_autostart(args.autostart == "on")
+        print("Lyrics Popup will start when you log in." if args.autostart == "on"
+              else "Lyrics Popup won't start when you log in any more.")
+        return
     if args.check is not None:
         if args.check:
             if " - " not in args.check:
@@ -2537,6 +2587,13 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setDesktopFileName(APP)
+
+    # Don't let KDE/GNOME "restore previous session" reopen the window at login;
+    # starting at login is only what the "Start when I log in" setting says.
+    def no_restore(manager):
+        manager.setRestartHint(QSessionManager.RestartHint.RestartNever)
+    app.saveStateRequest.connect(no_restore)
+    app.commitDataRequest.connect(no_restore)
     cfg = load_config()
     w = LyricsWindow(cfg, args.player)
     if args.fullscreen or (cfg.get("fullscreen") and not args.windowed):

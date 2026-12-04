@@ -3,6 +3,7 @@
 # update itself straight from GitHub.
 #   ./install.sh              install (or update an existing install)
 #   ./install.sh --autostart  install and start on login
+#   ./install.sh --no-autostart  install and stop it starting on login
 #   ./install.sh --uninstall  remove
 set -euo pipefail
 
@@ -49,6 +50,10 @@ sed -i "s|^Exec=.*|Exec=$BIN|" "$APPS"
 if [[ "${1:-}" == "--autostart" ]]; then
     install -Dm644 "$APPS" "$AUTOSTART"
     echo "Will start automatically on login."
+fi
+if [[ "${1:-}" == "--no-autostart" ]]; then
+    rm -f "$AUTOSTART"
+    echo "Won't start on login any more."
 fi
 
 echo "Installed $(git -C "$DEST" log -1 --format='%h (%cs)')."
